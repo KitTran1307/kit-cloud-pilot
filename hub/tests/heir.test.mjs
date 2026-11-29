@@ -42,7 +42,7 @@ test('route: a branch track with no session of its account goes to another accou
   const t = { kind: 'branch', repo: REPO, owner: { sessionId: 'GONE', pid: 1, account: 'acc2', configDir: 'C:/u/.claude-acc2', repoRoot: ROOT } };
   const w = { sessionId: 'W', pid: 7, waiterPid: 7, account: 'acc4', configDir: 'C:/u/.claude-acc4', gh: REPO, repoRoot: ROOT, watcher: true };
   const r = route(t, [w], alive(7));
-  assert.deepEqual(r, { to: 'W', newOwner: { sessionId: 'W', pid: 7, account: 'acc2', repoRoot: ROOT, configDir: 'C:/u/.claude-acc2' }, orphaned: false });
+  assert.deepEqual(r, { to: 'W', newOwner: { sessionId: 'W', pid: 7, account: 'acc2', repoRoot: ROOT, configDir: 'C:/u/.claude-acc2', listenerConfigDir: 'C:/u/.claude-acc4' }, orphaned: false });
   // A same-account session still wins, and a running wait wins over a watcher.
   const same = { ...w, sessionId: 'S', account: 'acc2', configDir: 'C:/u/.claude-acc2' };
   assert.equal(route(t, [w, same], alive(7)).to, 'S');
@@ -64,6 +64,17 @@ test('ownerAlive: the same process now running another session in the repository
   assert.equal(r.to, 'NEW');
   assert.equal(r.newOwner.sessionId, 'NEW');
   assert.equal(inside('D:/Work/demo2', ROOT), false);
+});
+
+test('review 2026-11-29: a deaf old session is still followed to the new session of its process; the heir config is where its pid is looked up', () => {
+  const t = { kind: 'branch', repo: REPO, owner: { sessionId: 'OLD', pid: 5, account: 'acc2', configDir: 'C:/u/.claude-acc2', listenerConfigDir: 'C:/u/.claude-acc4', repoRoot: ROOT } };
+  const seen = [];
+  const sessionOf = (pid, dir) => { seen.push(dir); return pid === 5 ? { sessionId: 'NEW', cwd: ROOT } : null; };
+  const r = route(t, [], alive(5), { deaf: true, sessionOf });
+  assert.deepEqual([r.to, r.orphaned, r.newOwner.sessionId, r.newOwner.account], ['NEW', false, 'NEW', 'acc2']);
+  assert.deepEqual(seen, ['C:/u/.claude-acc4']);
+  // Deaf with no new session and nobody else: orphaned as before.
+  assert.equal(route(t, [], alive(5), { deaf: true, sessionOf: () => ({ sessionId: 'OLD', cwd: ROOT }) }).orphaned, true);
 });
 
 test('watchersOf: live repo watches are listeners under their current session; ended or dead ones are not', () => {

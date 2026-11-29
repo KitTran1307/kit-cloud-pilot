@@ -24,7 +24,8 @@ export function ownerAlive(track, waiters, isAlive, sessionOf = noSession) {
   const w = waiters.find((x) => x.sessionId === owner.sessionId && liveWaiter(x, isAlive));
   if (w) return { ...owner, pid: w.pid };
   if (!isAlive(owner.pid)) return null;
-  const now = sessionOf(owner.pid, owner.configDir);
+  // listenerConfigDir: the heir's own config when the track kept another account's (its sessions/<pid>.json is there).
+  const now = sessionOf(owner.pid, owner.listenerConfigDir || owner.configDir);
   // The same process now runs another session in this repository: that session reads the news (its band takes its
   // own queue, never the old session's). Anything less certain keeps the owner as it is.
   if (now?.sessionId && now.sessionId !== owner.sessionId && inside(now.cwd, owner.repoRoot)) return { ...owner, sessionId: now.sessionId };
@@ -45,15 +46,18 @@ export function pickHeir(track, waiters, isAlive) {
 // (hub.mjs ownerDeaf), so it counts as gone: an heir takes the track, else the person is told.
 export function route(track, waiters, isAlive, { deaf = false, sessionOf = noSession } = {}) {
   const owner = track.owner ?? {};
-  const alive = deaf ? null : ownerAlive(track, waiters, isAlive, sessionOf);
-  if (alive) return { to: alive.sessionId, newOwner: alive.pid !== owner.pid || alive.sessionId !== owner.sessionId ? alive : null, orphaned: false };
+  const alive = ownerAlive(track, waiters, isAlive, sessionOf);
+  // A process that now runs another session is followed even when the old session counts as deaf: what it left unread
+  // says nothing about the new one (review 2026-11-29).
+  if (alive && alive.sessionId !== owner.sessionId) return { to: alive.sessionId, newOwner: alive, orphaned: false };
+  if (alive && !deaf) return { to: alive.sessionId, newOwner: alive.pid !== owner.pid || alive.sessionId !== owner.sessionId ? alive : null, orphaned: false };
   const heir = pickHeir(track, waiters, isAlive);
   if (heir) {
     // configDir: which Claude config messages the cloud session (`answer`, nudges). A branch track handed to a session
     // of another account keeps the account and config of the cloud session it follows; only the listener changes.
     const sameAccount = !owner.account || heir.account === owner.account;
     if (track.kind === 'branch' && !sameAccount) {
-      return { to: heir.sessionId, newOwner: { sessionId: heir.sessionId, pid: heir.pid, account: owner.account, repoRoot: heir.repoRoot, ...(owner.configDir ? { configDir: owner.configDir } : {}) }, orphaned: false };
+      return { to: heir.sessionId, newOwner: { sessionId: heir.sessionId, pid: heir.pid, account: owner.account, repoRoot: heir.repoRoot, ...(owner.configDir ? { configDir: owner.configDir } : {}), ...(heir.configDir ? { listenerConfigDir: heir.configDir } : {}) }, orphaned: false };
     }
     // An heir from before 1.6.0 has no configDir, so the old owner's is kept when the account is the same.
     const configDir = heir.configDir || (heir.account === owner.account ? owner.configDir : undefined);

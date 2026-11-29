@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.10.1
+
+- **A session replaced by `/clear` is followed even when the old one had left news unread.** Before, unread news made
+  the hub treat the old session as gone, so it kept the news there or told you, instead of passing it to the new session
+  running in the same window. After a handover to another account, the hub also looks up the new session in that
+  account's own folder.
+
 ## 1.10.0
 
 - **A cloud session is no longer left unheard when the local session that followed it has ended.** Its news (a PR
