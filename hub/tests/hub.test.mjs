@@ -181,7 +181,7 @@ test('repo track: the first look is a baseline; then events with their urgency r
   assert.deepEqual(quiet.events.map((e) => e.kind), ['quiet', 'quiet']);
 });
 
-test('route: owner alive; else an heir on the same repo and account; else orphaned', () => {
+test('route: owner alive; else an heir on the same repo, its own account first; else orphaned', () => {
   const t = track();
   const alive = (pids) => (pid) => pids.includes(pid);
   assert.deepEqual(route(t, [], alive([11])), { to: 'S1', newOwner: null, orphaned: false });
@@ -190,7 +190,12 @@ test('route: owner alive; else an heir on the same repo and account; else orphan
   const r = route(t, [other, heir], alive([22, 23, 33]));
   assert.equal(r.to, 'S2');
   assert.equal(r.newOwner.sessionId, 'S2');
-  assert.equal(route(t, [other], alive([22, 33])).orphaned, true);
+  // Rule changed 2026-11-29 (owner: fix the root cause of a cloud PR missed for two days): with no session of its own
+  // account, a session of another account on the repo hears it; the track keeps its account for messages.
+  const cross = route(t, [other], alive([22, 33]));
+  assert.equal(cross.to, 'S3');
+  assert.equal(cross.newOwner.account, t.owner.account);
+  assert.equal(route(t, [], alive([])).orphaned, true);
 });
 
 test('toast script escapes the text', () => {

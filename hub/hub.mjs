@@ -23,7 +23,8 @@ import { paths, readJson, writeJson, listJson, remove, log, withLock, isAlive } 
 import { makeApi, makeTokenFor } from './lib/gh.mjs';
 import { snapshot } from './lib/poll.mjs';
 import { trackEvents, trackTitle, askReminder, ASK_KINDS } from './lib/events.mjs';
-import { route, ownerAlive } from './lib/route.mjs';
+import { route, watchersOf } from './lib/route.mjs';
+import { sessionOfPid } from './lib/sessions.mjs';
 import { toast } from './lib/notify.mjs';
 import { alertEvents } from './lib/alerts.mjs';
 import { startAutofix } from './lib/autofix.mjs';
@@ -266,7 +267,8 @@ export function takeOwn(p, sessionId, { nowMs = Date.now(), settleMs = 60_000 } 
     const q = readJson(file, [], { cache: true });
     if (!q.length) return null;
     const found = new Set(readJson(p.tracked, []).filter((t) => t.discoveredBy && !t.claimed).map((t) => t.id));
-    const kept = (e) => found.has(e.trackId) && !ASK_KINDS.has(e.kind);
+    // Handed over from a session that ended: nobody else will read it, so this session hears it, watch-found or not.
+    const kept = (e) => found.has(e.trackId) && !ASK_KINDS.has(e.kind) && !e.handed_over;
     const own = q.filter((e) => !kept(e));
     if (!own.length) return null;
     const oldest = Math.min(...own.map((e) => e.at ?? nowMs));
@@ -432,21 +434,16 @@ export function ownerDeaf(p, t, nowMs = Date.now()) {
   const q = readJson(queueFile(p, sid), [], { cache: true });
   if (!q.length) return false;
   const found = new Set(readJson(p.tracked, [], { cache: true }).filter((x) => x.discoveredBy && !x.claimed).map((x) => x.id));
-  const ats = q.filter((e) => e.urgent && (ASK_KINDS.has(e.kind) || !found.has(e.trackId))).map((e) => e.at).filter(Number.isFinite);
+  const ats = q.filter((e) => e.urgent && (ASK_KINDS.has(e.kind) || e.handed_over || !found.has(e.trackId))).map((e) => e.at).filter(Number.isFinite);
   return ats.length > 0 && nowMs - Math.min(...ats) >= DEAF_MS;
 }
 export const PARK_REPO_AFTER_MS = 12 * 3600_000; // a repo track with nobody alive this long stops (no endless polling)
 
 // Call inside withLock: deliver a track's events (owner, heir, or orphaned + a rate-limited toast).
-function deliver(p, t, events, waiters, { nowMs, aliveFn, notify, alert, env }) {
+function deliver(p, t, events, waiters, { nowMs, aliveFn, notify, alert, env, sessionOf }) {
   const deaf = ownerDeaf(p, t, nowMs);
-  const dest = route(t, waiters, aliveFn, { deaf });
-  const handed = dest.newOwner && dest.newOwner.sessionId !== t.owner?.sessionId;
-  if (handed) {
-    log(p, `track ${t.id} handed from ${t.owner?.sessionId} to ${dest.newOwner.sessionId}`);
-    moveQueue(p, t.owner?.sessionId, dest.newOwner.sessionId, nowMs);
-  }
-  if (dest.newOwner) t.owner = dest.newOwner;
+  const dest = route(t, waiters, aliveFn, { deaf, sessionOf });
+  const handed = Boolean(dest.newOwner) && handOver(p, t, dest.newOwner, nowMs);
   enqueue(p, dest.to, events.map((e) => ({ ...e, at: nowMs, account: t.owner?.account, ...(handed ? { handed_over: true } : {}) })));
   log(p, `events ${t.id} -> ${dest.to}: ${events.map((e) => e.kind).join(',')}`);
   // Phone / command alerts (opt-in, see alerts.mjs): started now, never waited for, never fail the delivery.
@@ -469,18 +466,49 @@ function deliver(p, t, events, waiters, { nowMs, aliveFn, notify, alert, env }) 
   }
 }
 
+// Call inside withLock: the track gets its new owner; a new session also gets what was queued for the old one.
+function handOver(p, t, newOwner, nowMs) {
+  const handed = newOwner.sessionId !== t.owner?.sessionId;
+  if (handed) {
+    log(p, `track ${t.id} handed from ${t.owner?.sessionId} to ${newOwner.sessionId}`);
+    moveQueue(p, t.owner?.sessionId, newOwner.sessionId, nowMs);
+  }
+  t.owner = newOwner;
+  return handed;
+}
+
+// Call inside withLock, on a poll with no news for the track: an owner that ended (or stopped reading, or whose process
+// now runs another session) still hands the track and its queue to whoever listens, so nothing waits on a closed
+// session until the next event (2026-11-29: a PR and 20 events sat two days with a session that had ended). A watch
+// handed to a session that already watches the repository is closed instead: one watch per session is enough.
+function settleOwner(p, t, list, waiters, { nowMs, aliveFn, sessionOf }) {
+  const dest = route(t, waiters, aliveFn, { deaf: ownerDeaf(p, t, nowMs), sessionOf });
+  if (dest.orphaned) { t.orphanedSinceMs ??= nowMs; return; }
+  delete t.orphanedSinceMs;
+  if (!dest.newOwner) return;
+  const twin = t.kind === 'repo' && t.discover && dest.newOwner.sessionId !== t.owner?.sessionId
+    && list.some((x) => x !== t && x.active && x.kind === 'repo' && x.discover && x.repo.toLowerCase() === t.repo.toLowerCase() && x.owner?.sessionId === dest.newOwner.sessionId);
+  handOver(p, t, dest.newOwner, nowMs);
+  if (twin) {
+    t.active = false; t.endedMs = nowMs;
+    t.view = { ...(t.view ?? {}), state: 'parked', detail: 'stopped: the new owner already watches this repository' };
+  }
+}
+
 const toastWhat = (e) => (e.kind === 'question_waiting' ? `a question has waited ${e.waiting_min} min for an answer${e.pr ? ` (PR #${e.pr})` : ''}` : e.kind);
 
 // One poll of every repo with active tracks. Injected for tests: api, publicKey, nowMs, notify, aliveFn, cleanup, env,
 // alert (phone alerts), autofix (tell the session to fix its failed CI or conflict).
 export function pollOnce(p, {
   api, publicKey = null, nowMs = Date.now(), notify = toast, aliveFn = isAlive, cleanup, env = process.env, alert = alertEvents, autofix = startAutofix,
+  sessionOf = sessionOfPid,
 } = {}) {
   const active = readJson(p.tracked, []).filter((t) => t.active);
   const snaps = readJson(p.snapshots, {}, { cache: true });
   const errors = {};
-  const waiters = liveWaiters(p, aliveFn);
-  const ctx = { nowMs, aliveFn, notify, alert, env };
+  // Who listens: running waits, then sessions whose repo watch is live (their kit-cloud band takes their queue).
+  const waiters = [...liveWaiters(p, aliveFn), ...watchersOf(readJson(p.tracked, []), aliveFn, sessionOf)];
+  const ctx = { nowMs, aliveFn, notify, alert, env, sessionOf };
   for (const repo of [...new Set(active.map((t) => t.repo))]) {
     let tracks = active.filter((t) => t.repo === repo);
     try {
@@ -558,8 +586,7 @@ export function pollOnce(p, {
           }
           try { deliver(p, t, r.events, waiters, ctx); } catch (err) { log(p, `deliver ${t.id} failed: ${err.message}`); }
         }
-        else if (!ownerAlive(t, waiters, aliveFn)) t.orphanedSinceMs ??= nowMs;
-        else delete t.orphanedSinceMs;
+        else if (t.active) settleOwner(p, t, list, waiters, ctx);
         if (t.kind === 'repo' && t.orphanedSinceMs && nowMs - t.orphanedSinceMs >= PARK_REPO_AFTER_MS) {
           t.active = false; t.endedMs = nowMs;
           t.view = { ...(t.view ?? {}), state: 'parked', detail: 'stopped: no local session is watching' };

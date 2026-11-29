@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.10.0
+
+- **A cloud session is no longer left unheard when the local session that followed it has ended.** Its news (a PR
+  waiting for review, a conflict, a question) now moves to another Claude session open on the same repository, even
+  without a new event, together with what was already waiting for the session that ended. Before, a PR could wait for
+  days while the hub kept its news for a closed session.
+  - Sessions whose repository watch is on (the kit-cloud band does this by itself) count as listening, not only a
+    running `cloud-pilot wait`; a running wait is still asked first.
+  - With no session of the cloud session's own account open, a session of another account hears it. Replies and
+    nudges still go out as the account that owns the cloud session.
+  - A session that `/clear` or a resume replaced inside the same process is followed to the new session, so its band
+    reads the news (read from Claude Code's own session record when there is one; otherwise nothing changes).
+  - News handed over this way is shown even for a branch the repository watch found by itself.
+
 ## 1.9.1
 
 - **Easier to report a problem or ask a question:** issue forms for bugs and ideas, and a link to Discussions for
