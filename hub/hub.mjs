@@ -28,6 +28,7 @@ import { sessionOfPid } from './lib/sessions.mjs';
 import { toast } from './lib/notify.mjs';
 import { alertEvents } from './lib/alerts.mjs';
 import { startAutofix } from './lib/autofix.mjs';
+import { sessionIdOf } from './lib/send.mjs';
 import { resolveExe, safeCwd } from './lib/exe.mjs';
 import { loadPublicKey } from './lib/asks.mjs';
 import { setting } from './lib/config.mjs';
@@ -536,6 +537,9 @@ export function pollOnce(p, {
       });
       continue;
     }
+    try {
+      if (claimSiblings(p, repo, now, nowMs).length) tracks = readJson(p.tracked, []).filter((t) => t.active && t.repo === repo);
+    } catch (err) { log(p, `claim ${repo} failed: ${String(err.message).slice(0, 200)}`); }
     for (const t0 of tracks) {
       const r = trackEvents(t0, snaps[repo], now, nowMs);
       let mergedOk = false;
@@ -675,14 +679,78 @@ export function discover(p, repo, tracks, prev, now, nowMs = Date.now()) {
   const added = [];
   for (const r of fresh.slice(0, 20)) { // a burst of branches never floods the tracker
     if (!BRANCH_RE.test(r.branch) || r.branch.includes('..')) continue;
-    const taken = readJson(p.tracked, []).some((t) => t.active && t.kind === 'branch' && t.repo.toLowerCase() === repo.toLowerCase() && t.branch === r.branch);
+    const all = readJson(p.tracked, []);
+    const taken = all.some((t) => t.active && t.kind === 'branch' && t.repo.toLowerCase() === repo.toLowerCase() && t.branch === r.branch);
     if (taken) continue;
+    const parent = siblingParent(all, repo, now.prs?.[r.branch]?.sessionId, nowMs);
+    if (parent) {
+      const t = addTrack(p, siblingSpec(parent, repo, r.branch), parent.owner, nowMs);
+      added.push(t.id);
+      log(p, `watch ${repo}: ${r.branch} belongs to the cloud session of track ${parent.id}; tracked as ${t.id} for ${parent.owner?.sessionId}`);
+      continue;
+    }
     // The title is the branch name: a PR title is the PR author's text and never becomes a title (events carry it as untrusted_title).
     const t = addTrack(p, { kind: 'branch', repo, branch: r.branch, url: '', title: r.branch, discoveredBy: watcher.id, notify: watcher.notify }, watcher.owner, nowMs);
     added.push(t.id);
     log(p, `watch ${repo}: tracking new branch ${r.branch} as ${t.id}`);
   }
   return added;
+}
+
+// A cloud session may push more than the branch it was started on (2026-12-01: a session started for one
+// claude/* branch also pushed a second one and opened its PR there). Claude Code ends each PR body with the
+// link of the session that wrote it; a track whose own session link has the same id is that branch's parent. Only the
+// id is read (sessionFromBody keeps nothing else), and only a session id some track already holds gives ownership.
+export const SIBLING_WINDOW_MS = 24 * 3600_000;
+export function siblingParent(list, repo, sessionId, nowMs = Date.now()) {
+  if (typeof sessionId !== 'string' || !/^session_[A-Za-z0-9]{8,64}$/.test(sessionId)) return null;
+  const lower = String(repo).toLowerCase();
+  const hits = (Array.isArray(list) ? list : []).filter((t) => t && t.kind === 'branch' && (!t.discoveredBy || t.claimed)
+    && t.owner?.sessionId && String(t.repo ?? '').toLowerCase() === lower && sessionIdOf(t.url) === sessionId
+    && (t.active || nowMs - (t.endedMs ?? t.createdMs ?? 0) < SIBLING_WINDOW_MS));
+  hits.sort((a, b) => (Number(Boolean(b.active)) - Number(Boolean(a.active))) || ((b.createdMs ?? 0) - (a.createdMs ?? 0)));
+  return hits[0] ?? null;
+}
+
+const siblingSpec = (parent, repo, branch) => ({
+  kind: 'branch', repo, branch, url: parent.url,
+  title: `${String(parent.title || parent.branch || '').slice(0, 150)} (${branch})`,
+  notify: parent.notify, deleteMerged: parent.deleteMerged === true,
+});
+
+// A branch the watch found before its PR showed whose cloud session it is: once the PR links a tracked session, the
+// branch moves to that track's owner as its own (claimed), with what was queued for it so far. Inside one lock.
+export function claimSiblings(p, repo, now, nowMs = Date.now()) {
+  const lower = String(repo).toLowerCase();
+  return withLock(p, () => {
+    const list = readJson(p.tracked, []);
+    const moved = [];
+    for (const t of list) {
+      if (!t.active || t.kind !== 'branch' || !t.discoveredBy || t.claimed || String(t.repo).toLowerCase() !== lower) continue;
+      const parent = siblingParent(list, repo, now?.prs?.[t.branch]?.sessionId, nowMs);
+      if (!parent) continue;
+      const from = t.owner?.sessionId;
+      const spec = siblingSpec(parent, repo, t.branch);
+      Object.assign(t, { owner: { ...parent.owner }, url: spec.url, title: spec.title, localTitle: true, claimed: true, notify: spec.notify });
+      const n = moveTrackEvents(p, t.id, from, parent.owner.sessionId);
+      log(p, `track ${t.id} (${t.branch}) belongs to the cloud session of track ${parent.id}: now ${parent.owner.sessionId}'s${n ? `, ${n} queued event(s) moved` : ''}`);
+      moved.push(t.id);
+    }
+    if (moved.length) writeJson(p.tracked, list, { backup: true });
+    return moved;
+  });
+}
+
+// Call inside withLock: the queued events of one track go from one session's queue to another's.
+function moveTrackEvents(p, trackId, fromSession, toSession) {
+  if (!fromSession || !toSession || fromSession === toSession) return 0;
+  const from = queueFile(p, fromSession);
+  const q = readJson(from, []);
+  const mine = q.filter((e) => e?.trackId === trackId);
+  if (!mine.length) return 0;
+  writeJson(from, q.filter((e) => e?.trackId !== trackId));
+  enqueue(p, toSession, mine);
+  return mine.length;
 }
 
 // Delete a merged claude/* branch only when its tip is still the merged PR's head: new work pushed after the merge
@@ -880,7 +948,10 @@ export function main(argv, p = paths()) {
 // What this machine has for the hub: Node 18+, the gh CLI and a gh login. Never prints a token.
 export function doctor(p, { exec = execFileSync, version = process.version } = {}) {
   const major = Number(/^v(\d+)/.exec(version)?.[1] ?? 0);
-  const run = (args) => { try { return { ok: true, out: String(exec(resolveExe('gh'), args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 15000, cwd: safeCwd() })) }; } catch (err) { return { ok: false, out: String(err?.stdout ?? '') + String(err?.stderr ?? ''), missing: err?.code === 'ENOENT' }; } };
+  const once = (args, timeout) => { try { return { ok: true, out: String(exec(resolveExe('gh'), args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout, cwd: safeCwd() })) }; } catch (err) { return { ok: false, out: String(err?.stdout ?? '') + String(err?.stderr ?? ''), missing: err?.code === 'ENOENT', timedOut: err?.code === 'ETIMEDOUT' || (Boolean(err?.signal) && err?.status === null) }; } };
+  // gh's first start on a cold machine (a fresh CI runner, a virus scan on Windows) can take longer than 15 s: a
+  // timeout is asked once more with more time, so it never reads as "gh is not installed" (CI flake, 2026-11-29).
+  const run = (args) => { const r = once(args, 15000); return r.timedOut ? once(args, 60000) : r; };
   const ver = run(['--version']);
   const auth = ver.ok ? run(['auth', 'status']) : { ok: false };
   const problems = [];

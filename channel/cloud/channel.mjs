@@ -61,7 +61,6 @@ export const LEGACY_ASK_LABEL = 'CH\u{1EDC} B\u{1EA0}N';
 const ASK_LABELS = [ASK_LABEL, LEGACY_ASK_LABEL];
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-export const PUBLIC_KEY_FILE = path.join(HERE, 'channel-public.pem');
 export const PIN_FILE = path.join(HERE, 'channel.json');
 
 export function publicKeyFingerprint(key) {
@@ -98,10 +97,6 @@ export function loadTrustedKey(dir = HERE) {
   if (!fs.existsSync(keyFile)) throw new Error('channel-public.pem not found next to the script; refusing to verify');
   const pin = readPin(path.join(dir, 'channel.json'));
   return loadPublicKey(keyFile, { fingerprint: pin });
-}
-
-export function loadPrivateKey(file) {
-  return crypto.createPrivateKey(fs.readFileSync(file));
 }
 
 const toMs = (iso) => (typeof iso === 'string' ? Date.parse(iso) : NaN);
@@ -394,12 +389,6 @@ export async function listComments(api, repo, pr) {
     if (rows.length < PAGE) break;
   }
   return all;
-}
-
-// The PR author's login as the default allowed asker ([] when unknown, which accepts no ask).
-export async function prAuthors(api, repo, pr) {
-  const login = (await api(`repos/${repo}/pulls/${pr}`))?.user?.login;
-  return typeof login === 'string' && login ? [login.toLowerCase()] : [];
 }
 
 // The PR as one read: { authors: [login] | [], headSha, headRepo, baseRepo, defaultBranch }. headSha is null when GitHub gave no valid

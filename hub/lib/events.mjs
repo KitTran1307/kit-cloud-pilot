@@ -83,15 +83,30 @@ function askEvents(track, pr, memo, nowMs) {
 
 function ciEvent(track, pr, memo) {
   const key = `${pr.headSha}:${pr.ci}`;
+  // A failure reported before now passes: the PR is ready again. Without this the session that was told of the failure
+  // heard nothing more until "stalled" an hour later (2026-12-01). Once per failure reported.
+  if (pr.state === 'open' && pr.ci === 'success' && memo.ciFailed) {
+    delete memo.ciFailed;
+    memo.ci = key;
+    return [ev(track, 'ci-fixed', { pr: pr.number, pr_url: pr.url, head: pr.headSha.slice(0, 9) })];
+  }
   if (pr.state !== 'open' || pr.ci !== 'failure' || memo.ci === key) { if (pr.ci) memo.ci = key; return []; }
   memo.ci = key;
+  memo.ciFailed = pr.headSha;
   return [ev(track, 'ci-failed', { pr: pr.number, pr_url: pr.url, head: pr.headSha.slice(0, 9) }, true)];
 }
 
 // A merge conflict, once per PR head (a new push that still conflicts is reported again). base_ref is a name from
 // GitHub: it is passed on only in the shape of a plain branch name.
 function conflictEvent(track, pr, memo) {
-  if (pr.mergeState === 'clean') delete memo.conflict; // resolved: a conflict that comes back on the same head is new
+  // Resolved: a reported conflict is gone (any merge state GitHub knows other than dirty). Told once, so the session
+  // that heard "conflict" knows the PR can be merged again (2026-12-01: a PR sat mergeable and unheard for half an hour). A conflict
+  // that comes back, even on the same head, is new.
+  const known = typeof pr.mergeState === 'string' && pr.mergeState !== '' && pr.mergeState !== 'unknown';
+  if (memo.conflict && pr.state === 'open' && known && pr.mergeState !== 'dirty') {
+    delete memo.conflict;
+    return [ev(track, 'conflict-resolved', { pr: pr.number, pr_url: pr.url, head: pr.headSha.slice(0, 9), merge_state: pr.mergeState })];
+  }
   if (pr.state !== 'open' || pr.mergeState !== 'dirty' || memo.conflict === pr.headSha) return [];
   memo.conflict = pr.headSha;
   const base = pr.baseRef;

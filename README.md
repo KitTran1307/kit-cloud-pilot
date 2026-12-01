@@ -14,7 +14,7 @@ something.
 you ──► local Claude (CLI) ──cloud-pilot start──► cloud session ──► claude/<branch> + pull request on GitHub
               ▲                                                            │
               └──────── cloud-pilot wait ◄── hub (one process, polls GitHub, cached) ◄──┘
-                         events: pr-opened · ci-failed · conflict · question · merged · stalled ...
+                         events: pr-opened · ci-failed · conflict · ci-fixed · conflict-resolved · question · merged · stalled ...
 ```
 
 Want to *see* the sessions above the prompt? Add the optional band,

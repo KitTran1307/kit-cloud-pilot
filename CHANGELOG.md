@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.11.0
+
+- **You hear when a blocked PR is ready again.** After a conflict or a failed CI was reported (and the hub asked the
+  cloud session to fix it), the fix used to arrive in silence: the session that heard "conflict" learned nothing more
+  until "stalled" an hour later, while the PR already waited to be merged. Now it gets `conflict-resolved` once the
+  conflict is gone, or `ci-fixed` once CI passes again.
+- **A branch a cloud session pushes beside its own reaches the session that started it.** A cloud session sometimes
+  opens a second branch and PR for part of its task. The repository watch found those branches and held their news
+  for the watching session, so the session that had started the cloud session never heard of the PR it was waiting
+  for. Claude Code ends each PR body with the link of the session that wrote it; when that link names a cloud session
+  the hub already follows, the branch now counts as that session's own, together with any news already waiting for it.
+  Only the session id is read from the PR, and only a session the hub already follows can be matched.
+- **`doctor` no longer reports gh as missing when gh is only slow to start** (a cold machine or a virus scan can take
+  longer than 15 seconds the first time): a timeout is asked once more with more time.
+
 ## 1.10.1
 
 - **A session replaced by `/clear` is followed even when the old one had left news unread.** Before, unread news made

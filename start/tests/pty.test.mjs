@@ -14,9 +14,19 @@ import { FAKE_CLAUDE, cleanEnv, cleanup, run, samePath, tmp, waitFor } from './h
 const helpers = [];
 after(async () => {
   for (const h of helpers) h.closeStdin(); // a helper that is still running stops its command when its stdin closes
-  await Promise.all(helpers.map((h) => Promise.race([h.done, new Promise((r) => setTimeout(r, 5000))])));
+  await Promise.all(helpers.map((h) => Promise.race([h.done, new Promise((r) => setTimeout(r, 5000).unref())])));
+  // One that still runs (a test that timed out) is killed and let go: a live child and its pipes keep this file's
+  // process open, and the test runner then waits for it with no end (a macOS Node 18 CI run hung 27 min, 2026-11-26).
+  for (const h of helpers) h.release();
   cleanup();
 });
+
+// A child this file started must never outlive it: killed when still running, its pipes closed, its handle let go.
+function release(child) {
+  if (child.exitCode === null && child.signalCode === null) { try { child.kill('SIGKILL'); } catch { /* gone already */ } }
+  for (const s of [child.stdin, child.stdout, child.stderr]) { try { s?.destroy(); } catch { /* closed */ } }
+  child.unref();
+}
 
 const FORCED_PYTHON = process.env.CLOUD_PILOT_PYTHON;
 const baseEnv = (extra = {}) => cleanEnv({ ...(FORCED_PYTHON ? { CLOUD_PILOT_PYTHON: FORCED_PYTHON } : {}), ...extra });
@@ -36,18 +46,21 @@ function helper(request, { env = baseEnv() } = {}) {
   h.done = new Promise((resolve) => child.on('close', (code) => { h.code = code; resolve(h); }));
   h.closeStdin = () => child.stdin.end();
   h.kill = () => child.kill();
+  h.release = () => release(child);
   child.stdin.on('error', () => {});
   child.stdin.write(typeof request === 'string' ? request : `${JSON.stringify(request)}\n`);
   helpers.push(h);
   return h;
 }
-const withTimeout = (promise, ms, what) => Promise.race([promise, new Promise((_, rej) => setTimeout(() => rej(new Error(`timed out: ${what}`)), ms))]);
+const withTimeout = (promise, ms, what) => Promise.race([promise, new Promise((_, rej) => setTimeout(() => rej(new Error(`timed out: ${what}`)), ms).unref())]);
 
 describe('pty_run.py', { skip }, () => {
   test('--check says the backend is there', async () => {
     const child = spawn(python.cmd, [...python.args, '-I', PTY_SCRIPT, '--check'], { stdio: 'ignore', windowsHide: true });
-    const code = await new Promise((resolve) => child.on('close', resolve));
-    assert.equal(code, 0);
+    try {
+      const code = await withTimeout(new Promise((resolve) => child.on('close', resolve)), 20000, 'pty_run.py --check');
+      assert.equal(code, 0);
+    } finally { release(child); }
   });
 
   test('gives the command a terminal and relays its output', async () => {

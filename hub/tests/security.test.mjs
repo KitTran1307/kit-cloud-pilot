@@ -390,6 +390,27 @@ test('4: doctor finds gh by PATH even when the current folder holds a gh.exe', {
   }
 });
 
+test('doctor asks gh again with more time when its first start times out, never when gh is missing', () => {
+  const p = paths(mkdtempSync(join(tmpdir(), 'cloud-pilot-doctor-')));
+  const timeouts = [];
+  let first = true;
+  const slow = (cmd, args, opts) => {
+    timeouts.push(opts.timeout);
+    if (args[0] === '--version' && first) { first = false; throw Object.assign(new Error('spawnSync gh ETIMEDOUT'), { code: 'ETIMEDOUT' }); }
+    return args[0] === '--version' ? 'gh version 2.98.0 (2026-11-01)\n' : 'Logged in';
+  };
+  const r = doctor(p, { exec: slow });
+  assert.equal(r.gh, '2.98.0');
+  assert.equal(r.ghSignedIn, true);
+  assert.deepEqual(timeouts, [15000, 60000, 15000]);
+  const asked = [];
+  const missing = (cmd, args) => { asked.push(args[0]); throw Object.assign(new Error('spawnSync gh ENOENT'), { code: 'ENOENT' }); };
+  const m = doctor(p, { exec: missing });
+  assert.equal(m.gh, null);
+  assert.deepEqual(asked, ['--version'], 'a missing gh is asked once');
+  rmSync(p.dir, { recursive: true, force: true });
+});
+
 test('hub files are private on macOS and Linux, an existing install included', { skip: process.platform === 'win32' ? 'Windows keeps the profile folder private itself' : false }, () => {
   const dir = join(tmpdir(), `cloud-pilot-perm-${process.pid}`);
   mkdirSync(dir, { recursive: true, mode: 0o755 });
