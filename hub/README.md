@@ -54,6 +54,7 @@ sets in its tool shells. `track`, `watch` and `wait` start the hub when it is no
 - Alerts (off unless set): for each event whose kind is in `CLOUD_PILOT_NOTIFY_KINDS` the hub runs
   `CLOUD_PILOT_NOTIFY_CMD` and/or posts to ntfy. Neither is waited for; the command is killed after 15 s and failures
   only go to `hub.log`. See the settings below.
+- `cloud-pilot dismiss --id <trackId> | --repo owner/name --pr N`: the asks of that track (or of every branch track of the PR) made so far count as handled (the local session dealt with them another way): the row stops saying `asking`, reminders stop; a later ask still waits. Kept in `handled.json`.
 - `cloud-pilot nudge --id <trackId> | --repo owner/name --pr N [--text "<message>"]` sends a message to a track's cloud
   session now and prints `{sent, session_url, reason}` (exit 0 even when not sent, 1 for bad arguments).
 - A PR closed without GitHub's merge whose head commit is in its base branch (merged locally and pushed) is reported as
@@ -78,7 +79,7 @@ sets in its tool shells. `track`, `watch` and `wait` start the hub when it is no
 - `question_stale` (urgent): the newest ask of a PR has a properly signed answer, but none of them is for the PR's
   current head commit. The cloud side accepts an answer only for the head it sees, so after a push that answer cannot be
   used and its `wait` goes on. The event says which head the answer was for and which is current, and that the answer
-  must be given again for the new commit. It is sent once per ask and head, after the head has stood for 5 minutes (a
+  must be given again for the new commit. It is sent once per ask, after the head has stood for 5 minutes; when the session pushes again after that, it went on working (a session waiting on an answer does not push), so the ask stops counting as waiting and is not told again (1.14.0) (a
   session that is still working keeps pushing; one that waits does not), and never for an older ask, an edited ask or
   an ask with no signed answer. A session that already read its answer and moved on may also see one: check before
   answering again.

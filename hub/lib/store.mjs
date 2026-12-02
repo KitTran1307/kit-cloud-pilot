@@ -33,6 +33,8 @@ export function paths(dir = hubDir()) {
     lock: join(dir, 'tracked.lock'),
     accounts: join(dir, 'accounts.json'),
     briefs: join(dir, 'briefs'),
+    // { trackId: ms } of the last follow-up a local session sent each tracked cloud session (cloud-pilot nudge).
+    handled: join(dir, 'handled.json'),
   };
 }
 

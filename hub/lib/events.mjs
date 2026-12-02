@@ -89,7 +89,29 @@ function askEvents(track, pr, memo, nowMs) {
     }, true));
   }
   if (staleSeen.size) memo.staleAsks = [...staleSeen].slice(-400);
+  // The head each stale ask was first told for: a later push shows the session went on working (see openAsks).
+  for (const a of staleNow(pr, nowMs)) {
+    memo.staleTold = { ...(memo.staleTold ?? {}) };
+    memo.staleTold[a.commentId] ??= pr.headSha;
+  }
   return out;
+}
+
+// The PR with only the asks that still wait (1.14.0, 2026-12-02: PTH #81 read "asking" for hours after the session had
+// its answer). An ask is handled when the local session sent the cloud session a follow-up after it was asked
+// (`cloud-pilot nudge`: track.handledMs), or, for an ask whose answer is for an older commit, when the session pushed
+// again after that was told: a session waiting on an answer does not push (cloud policy), one that pushes went on.
+function openAsks(pr, memo, track) {
+  if (!pr) return pr;
+  const handledMs = Number(track.handledMs) || 0;
+  for (const a of pr.staleAsks ?? []) {
+    const told = memo.staleTold?.[a.commentId];
+    if (told && told !== pr.headSha && !(memo.movedOn ?? []).includes(a.commentId)) memo.movedOn = [...(memo.movedOn ?? []), a.commentId].slice(-200);
+  }
+  const open = (a) => !(handledMs && (Number(a.createdMs) || 0) < handledMs) && !(memo.movedOn ?? []).includes(a.commentId);
+  const asks = (pr.asks ?? []).filter(open);
+  const staleAsks = (pr.staleAsks ?? []).filter(open);
+  return asks.length === (pr.asks ?? []).length && staleAsks.length === (pr.staleAsks ?? []).length ? pr : { ...pr, asks, staleAsks };
 }
 
 function ciEvent(track, pr, memo) {
@@ -177,9 +199,10 @@ function branchTrack(track, now, nowMs) {
   }
   // The snapshot decided which PR is this track's (snapshot.current); hand-built snapshots fall back to currentPr.
   const cand = now.prs[track.branch];
-  const pr = now.current && track.id in now.current ? (now.current[track.id] ? cand : null) : currentPr(cand, track, now.branches?.[track.branch]?.sha);
+  let pr = now.current && track.id in now.current ? (now.current[track.id] ? cand : null) : currentPr(cand, track, now.branches?.[track.branch]?.sha);
   const br = now.branches[track.branch];
   if (br?.exists || pr) memo.sawBranch = true;
+  pr = openAsks(pr, memo, track);
   const last = max(track.createdMs, br?.tipMs, pr?.updatedMs);
   let active = true;
   let view;

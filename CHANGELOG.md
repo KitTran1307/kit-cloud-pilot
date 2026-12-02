@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.14.0
+
+- **A question that was dealt with stops showing as waiting.** A question whose answer was for an older commit is told
+  once; when the cloud session pushes again after that, it has evidently gone on working, so the question no longer
+  shows as "asking", no longer holds the PR back from "ready to merge" and is no longer reminded (one question was
+  answered three times and still showed as asking for hours).
+- **New: `cloud-pilot dismiss --repo owner/name --pr N`** (or `--id <trackId>`). For a question you handled some other
+  way, for example on a PR that touches agent config, which the channel never approves: the question stops showing as
+  waiting and its reminders stop; a later question still waits. `answer` now points to it when it refuses such a PR.
+
 ## 1.13.1
 
 - To be exact about 1.13.0: a draft PR no longer sends `pr-opened`, but a failed CI, a conflict, a question or a

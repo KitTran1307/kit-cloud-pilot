@@ -164,6 +164,22 @@ export function addTrack(p, spec, owner, nowMs = Date.now(), env = process.env) 
   });
 }
 
+// The asks of a track (or of every branch track of repo + PR) up to now count as handled: the local session dealt with
+// them another way (it merged the PR itself, the channel refused the PR for touching agent config, the session was
+// told in its own chat). The hub stops showing them as waiting and stops reminding; a later ask still waits.
+export function dismiss(p, { id, repo, pr }, nowMs = Date.now()) {
+  return withLock(p, () => {
+    const list = readJson(p.tracked, []);
+    const hits = list.filter((t) => t && t.kind === 'branch' && (id ? t.id === id
+      : String(t.repo ?? '').toLowerCase() === String(repo ?? '').toLowerCase() && Number.isInteger(pr) && t.memo?.pr === pr));
+    if (!hits.length) return [];
+    const map = readJson(p.handled, {}) ?? {};
+    for (const t of hits) map[t.id] = nowMs;
+    writeJson(p.handled, map);
+    return hits.map((t) => t.id);
+  });
+}
+
 export function untrack(p, id) {
   return withLock(p, () => {
     const list = readJson(p.tracked, []);
@@ -540,8 +556,11 @@ export function pollOnce(p, {
     try {
       if (claimSiblings(p, repo, now, nowMs).length) tracks = readJson(p.tracked, []).filter((t) => t.active && t.repo === repo);
     } catch (err) { log(p, `claim ${repo} failed: ${String(err.message).slice(0, 200)}`); }
+    // Follow-ups sent by cloud-pilot nudge: the asks before them count as handled (events.mjs openAsks).
+    let handled = {};
+    try { handled = readJson(p.handled, {}) ?? {}; } catch { handled = {}; }
     for (const t0 of tracks) {
-      const r = trackEvents(t0, snaps[repo], now, nowMs);
+      const r = trackEvents(Number.isFinite(handled[t0.id]) ? { ...t0, handledMs: handled[t0.id] } : t0, snaps[repo], now, nowMs);
       let mergedOk = false;
       withLock(p, () => {
         const list = readJson(p.tracked, []);
@@ -902,6 +921,16 @@ export function main(argv, p = paths()) {
     case 'untrack':
       console.log(JSON.stringify({ ok: untrack(p, String(flags.id ?? '')) }));
       return;
+    case 'dismiss': {
+      const id = flags.id ? String(flags.id) : '';
+      const pr = Number(flags.pr);
+      if (!id && !(typeof flags.repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(flags.repo) && Number.isInteger(pr) && pr > 0)) {
+        throw new Error('usage: cloud-pilot dismiss --id <trackId> | --repo owner/name --pr N');
+      }
+      const ids = dismiss(p, { id, repo: flags.repo, pr });
+      console.log(JSON.stringify({ ok: ids.length > 0, tracks: ids }));
+      return;
+    }
     case 'wait':
       cmdWait(p, flags);
       return;
@@ -941,7 +970,7 @@ export function main(argv, p = paths()) {
       cmdDaemon(p).catch((err) => { log(p, `daemon crashed: ${String(err?.stack || err).split('\n').slice(0, 3).join(' | ')}`); process.exitCode = 1; });
       return;
     default:
-      throw new Error('usage: hub.mjs track|track-repo|watch|unwatch|untrack|wait|status|stop|doctor|daemon (see the header)');
+      throw new Error('usage: hub.mjs track|track-repo|watch|unwatch|untrack|dismiss|wait|status|stop|doctor|daemon (see the header)');
   }
 }
 

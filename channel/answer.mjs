@@ -79,7 +79,7 @@ async function assertNoAgentConfig(api, opts, info) {
   }
   const hits = listed.names.filter(isAgentConfigPath);
   if (hits.length) {
-    throw new Error(`the PR touches agent or automation config (${stripHidden(hits.slice(0, 3).join(', '))}); such a PR can never be approved through the channel`);
+    throw new Error(`the PR touches agent or automation config (${stripHidden(hits.slice(0, 3).join(', '))}); such a PR can never be approved through the channel; review the diff and handle it locally, then run cloud-pilot dismiss --repo <owner/name> --pr <N> so the question stops showing as waiting`);
   }
   if (listed.truncated) throw new Error('the PR has too many files to check for agent or automation config; refusing to answer');
 }

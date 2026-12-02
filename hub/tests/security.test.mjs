@@ -265,15 +265,32 @@ test('3: question_stale is urgent, once per ask and current head, after the head
   assert.match(r.view.detail, /older commit/);
   ({ s, r } = eventsAt(T0 + 40 * MIN, s, r.memo));
   assert.ok(!r.events.some((e) => e.kind === 'question_stale'), 'once per ask and head');
-  head = H3; // the session pushes again: a new head, a new report
+  // 1.14.0: the session pushes again after it was told: a session waiting on an answer does not push (cloud policy),
+  // so it went on working: no new report, and the ask no longer waits (PTH #81, 2026-12-02: re-signed 3 times).
+  head = H3;
   ({ s, r } = eventsAt(T0 + 42 * MIN, s, r.memo));
   ({ s, r } = eventsAt(T0 + 42 * MIN + STALE_SETTLE_MS, s, r.memo));
-  assert.deepEqual(r.events.filter((e) => e.kind === 'question_stale').map((e) => e.head), [H3.slice(0, 9)]);
+  assert.deepEqual(r.events.filter((e) => e.kind === 'question_stale'), []);
+  assert.equal(r.view.state, 'pr');
   comments.push(answerComment(3, ask, H3, T0 + 50 * MIN)); // answered again for the current head: nothing more
   updated = T0 + 50 * MIN;
   ({ s, r } = eventsAt(T0 + 52 * MIN, s, r.memo));
   assert.ok(!r.events.some((e) => e.kind === 'question_stale'));
   assert.equal(r.view.state, 'pr');
+});
+
+test('1.14: a follow-up (handledMs) after an ask clears it: a stale one and one the channel cannot answer alike; a later ask still waits', () => {
+  const ask = askComment(1);
+  const comments = [ask];
+  const api = apiFor(() => H2, () => comments, () => T0 + 30 * MIN);
+  const s = snapshot(api, REPO, [track()], { nowMs: T0 + 40 * MIN, publicKey, prev: null });
+  const before = trackEvents(track({ memo: {} }), null, s, T0 + 40 * MIN);
+  assert.equal(before.view.state, 'question');
+  const after = trackEvents(track({ memo: before.memo, handledMs: T0 + 41 * MIN }), null, s, T0 + 42 * MIN);
+  assert.equal(after.view.state, 'pr');
+  // A follow-up older than the ask clears nothing.
+  const older = trackEvents(track({ memo: before.memo, handledMs: 1 }), null, s, T0 + 42 * MIN);
+  assert.equal(older.view.state, 'question');
 });
 
 test('3: only the newest ask can be stale; an unknown head or an edited ask never is', () => {
@@ -421,4 +438,23 @@ test('hub files are private on macOS and Linux, an existing install included', {
   assert.equal(statSync(dir).mode & 0o777, 0o700);
   assert.equal(statSync(file).mode & 0o777, 0o600);
   rmSync(dir, { recursive: true, force: true });
+});
+
+test('1.14: dismiss marks a track (or every branch track of repo + PR) handled; nothing matching is ok:false', async () => {
+  const { dismiss } = await import('../hub.mjs');
+  const { paths } = await import('../lib/store.mjs');
+  const { mkdtempSync, readFileSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'dismiss-'));
+  const p = paths(dir);
+  writeFileSync(p.tracked, JSON.stringify([
+    { id: 'a1', kind: 'branch', repo: 'O/R', branch: 'claude/x', memo: { pr: 81 }, active: true },
+    { id: 'b2', kind: 'branch', repo: 'o/r', branch: 'claude/y', memo: { pr: 82 }, active: true },
+    { id: 'r3', kind: 'repo', repo: 'o/r', memo: {}, active: true },
+  ]));
+  assert.deepEqual(dismiss(p, { repo: 'o/r', pr: 81 }, 1000), ['a1']);
+  assert.deepEqual(dismiss(p, { id: 'b2' }, 2000), ['b2']);
+  assert.deepEqual(dismiss(p, { id: 'r3' }, 3000), []);
+  assert.deepEqual(JSON.parse(readFileSync(p.handled, 'utf8')), { a1: 1000, b2: 2000 });
 });

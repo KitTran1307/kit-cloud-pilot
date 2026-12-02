@@ -219,11 +219,11 @@ export function snapshot(api, repo, tracks, { nowMs = Date.now(), publicKey = nu
       pr.lastCommentAuthor = comments.at(-1)?.user?.login ?? '';
       const authors = askAuthors ?? (pr.author ? [pr.author.toLowerCase()] : []);
       pr.asks = pendingQuestions(comments, { repo, pr: pr.number, publicKey, nowMs, authors }).map((a) => ({
-        id: a.id, commentId: a.commentId, sha: a.questionSha256, author: a.author, edited: a.edited, text: stripHidden(a.text).slice(0, 2000),
+        id: a.id, commentId: a.commentId, sha: a.questionSha256, author: a.author, edited: a.edited, createdMs: a.createdMs, text: stripHidden(a.text).slice(0, 2000),
       }));
       // An answer signed for an earlier head of the PR: the cloud side will not accept it (see staleQuestions).
       pr.staleAsks = staleQuestions(comments, { repo, pr: pr.number, publicKey, nowMs, headSha: pr.headSha, authors }).map((a) => ({
-        id: a.id, commentId: a.commentId, sha: a.questionSha256, author: a.author, answeredHead: a.answeredHead, text: stripHidden(a.text).slice(0, 2000),
+        id: a.id, commentId: a.commentId, sha: a.questionSha256, author: a.author, answeredHead: a.answeredHead, createdMs: a.createdMs, text: stripHidden(a.text).slice(0, 2000),
       }));
       if (pr.asks.length || pr.staleAsks.length) Object.assign(pr, agentConfigCheck(api, repo, pr.number));
     }
