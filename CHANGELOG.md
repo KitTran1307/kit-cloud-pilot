@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.13.1
+
+- To be exact about 1.13.0: a draft PR no longer sends `pr-opened`, but a failed CI, a conflict, a question or a
+  blocked status line on a draft still reach you.
+- `DONE` / `XONG` skips the 10 minute wait only when followed by a separator (`DONE:`, `XONG —`) and only when that
+  status line was written for the PR's current commit: an old "done" left from an earlier push, or "Done-ish", does not.
+- A blocked status line typed in decomposed Unicode (`KẸT` as E + combining dot) is recognised too.
+- `cloud-pilot answer` and `nudge` find the cloud session behind a draft PR again (1.13.0 stopped recording a draft
+  PR on its track).
+
 ## 1.13.0
 
 - **A blocked cloud session is heard at once.** When a cloud session's status line (the first line of its PR body) turns

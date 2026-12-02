@@ -23,7 +23,10 @@ const MERGEABLE = new Set(['clean', 'has_hooks']);
 // A PR status line that needs the person: English words, or the protocol's original Vietnamese ones.
 const URGENT_TEXT = /WAITING FOR YOU|BLOCKED|CH\u1edc B\u1ea0N|K\u1eb8T/;
 // A PR status line (the body's first line) saying the session finished: ready-to-merge needs no quiet stretch then.
-const DONE_TEXT = /^\W*(DONE|XONG)\b/i;
+// Anchored to a separator ("DONE:", "XONG —"): "Done-ish" or "done, but still pushing" is not it (review 2026-12-02).
+const DONE_TEXT = /^\W*(DONE|XONG)\s*(?::|\u2013|\u2014|-(?=\s))/i;
+// PR text is compared in NFC: a "KẸT" typed in decomposed form (NFD) is the same word.
+const nfc = (s) => String(s ?? '').normalize('NFC');
 
 // The question events. A question waits on someone, so it is never held back the way other news may be.
 export const ASK_KINDS = new Set(['question', 'question_stale', 'question_unanswerable', 'question_waiting']);
@@ -122,7 +125,8 @@ function readyEvent(track, pr, memo, idle, nowMs) {
   }
   const s = memo.mergeableSince;
   // The session said it finished (its status line reads DONE / XONG): nothing more is coming, so no quiet stretch either.
-  const said = DONE_TEXT.test(pr.flag ?? '');
+  // Only a status line first seen on this head counts: a DONE left from an earlier push says nothing of the new one.
+  const said = DONE_TEXT.test(nfc(pr.flag)) && memo.flagHead === pr.headSha;
   if (!s || s.head !== pr.headSha || memo.ready === pr.headSha || (!said && (idle < READY_QUIET_MS || nowMs - s.ms < READY_QUIET_MS))) return [];
   memo.ready = pr.headSha;
   return [ev(track, 'ready-to-merge', {
@@ -141,7 +145,8 @@ function statusEvent(track, pr, memo) {
   const flag = pr.flag ?? '';
   if (pr.state !== 'open' || flag === (memo.flag ?? '')) return [];
   memo.flag = flag;
-  if (!URGENT_TEXT.test(flag)) return [];
+  memo.flagHead = pr.headSha;
+  if (!URGENT_TEXT.test(nfc(flag))) return [];
   return [ev(track, 'status-line', { pr: pr.number, pr_url: pr.url, head: pr.headSha.slice(0, 9), untrusted_text: flag }, true)];
 }
 
@@ -181,8 +186,12 @@ function branchTrack(track, now, nowMs) {
   // A draft PR is still the cloud's work in progress: the status views show it, but it wakes nobody until it is marked
   // ready (2026-12-02: a draft with no CI woke the local session for nothing). A draft merged or closed as it is still
   // reports merged / closed below.
-  if (pr && memo.pr !== pr.number && !(pr.draft && pr.state === 'open')) {
-    memo.pr = pr.number;
+  // memo.pr is kept for every PR (send/nudge find the session behind a PR by it); memo.prTold is the PR pr-opened was told
+  // for (null: not yet). A memo from before 1.13.0 has no prTold: its memo.pr was told.
+  if (pr && memo.pr !== pr.number) { memo.pr = pr.number; memo.prTold = memo.prTold ?? null; }
+  const told = memo.prTold === undefined ? memo.pr : memo.prTold;
+  if (pr && told !== pr.number && !(pr.draft && pr.state === 'open')) {
+    memo.prTold = pr.number;
     events.push(ev(track, 'pr-opened', { pr: pr.number, pr_url: pr.url, ...(pr.title ? { untrusted_title: pr.title } : {}) }));
   }
   if (pr?.merged) {
@@ -269,7 +278,7 @@ function repoTrack(track, prev, now, nowMs) {
     const b = prev.prs?.[ref];
     const base = { pr: p.number, branch: ref, pr_url: p.url };
     if (!b || b.number !== p.number) {
-      events.push(ev(track, 'opened', { ...base, untrusted_title: p.title, untrusted_text: p.flag }, URGENT_TEXT.test(p.flag)));
+      events.push(ev(track, 'opened', { ...base, untrusted_title: p.title, untrusted_text: p.flag }, URGENT_TEXT.test(nfc(p.flag))));
       continue;
     }
     const pe = settled(p);
@@ -282,7 +291,7 @@ function repoTrack(track, prev, now, nowMs) {
       const trusted = who !== '' && (track.askAuthors?.length ? track.askAuthors : [String(p.author ?? '').toLowerCase()]).includes(who);
       events.push(ev(track, 'comment', { ...base, comment_author: p.lastCommentAuthor ?? '', ...(trusted ? { untrusted_text: p.lastComment } : {}) }, trusted && URGENT_TEXT.test(p.lastComment ?? '')));
     }
-    if (p.flag !== b.flag) events.push(ev(track, 'status-line', { ...base, untrusted_text: p.flag }, URGENT_TEXT.test(p.flag)));
+    if (p.flag !== b.flag) events.push(ev(track, 'status-line', { ...base, untrusted_text: p.flag }, URGENT_TEXT.test(nfc(p.flag))));
     if (p.state === 'open' && p.headSha !== b.headSha) events.push(ev(track, 'pushed', { ...base, head: p.headSha.slice(0, 9) }));
     if (p.state === 'open') {
       events.push(...askEvents(track, p, memo, nowMs).map((e) => ({ ...e, branch: ref })));

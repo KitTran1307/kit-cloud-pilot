@@ -131,3 +131,24 @@ test('1.13: a session that says DONE / XONG with its PR mergeable gets ready-to-
   // Not mergeable (CI running): still nothing, whatever the status says.
   assert.deepEqual(run([[pr({ flag: 'DONE', ci: 'pending' }), 6], [pr({ flag: 'DONE', ci: 'pending' }), 30]]).flatMap((g) => g.kinds), ['pr-opened']);
 });
+
+test('1.13.1 review: a draft still records memo.pr (send/nudge find the session by it); an old memo is not told pr-opened again', () => {
+  const got = run([[pr({ draft: true }), 6]]);
+  let t = { ...track, memo: {} };
+  const r = trackEvents(t, null, snap(pr({ draft: true })), T0 + 6 * MIN);
+  assert.equal(r.memo.pr, 76);
+  assert.equal(r.memo.prTold, null);
+  assert.deepEqual(got[0].kinds, []);
+  // A memo written by 1.12 (pr told, no prTold) hears nothing new.
+  const legacy = trackEvents({ ...track, memo: { pr: 76 } }, null, snap(pr({ flag: 'x' })), T0 + 6 * MIN);
+  assert.ok(!legacy.events.some((e) => e.kind === 'pr-opened'));
+});
+
+test('1.13.1 review: DONE needs a separator and must be first seen on the current head; NFD KẸT is urgent too', () => {
+  // "Done-ish" is no status line.
+  assert.deepEqual(run([[pr({ flag: 'Done-ish, still pushing' }), 6]])[0].kinds, ['pr-opened']);
+  // A DONE seen on head a, then head b pushed: no shortcut for b (the usual 10 min wait applies).
+  const got = run([[pr({ flag: 'DONE: x' }), 6], [pr({ flag: 'DONE: x', headSha: 'bbbbbbbbbbbb', updatedMs: T0 + 8 * MIN }), 8, T0 + 8 * MIN], [pr({ flag: 'DONE: x', headSha: 'bbbbbbbbbbbb', updatedMs: T0 + 8 * MIN }), 9, T0 + 8 * MIN]]);
+  assert.deepEqual(got.map((g) => g.kinds), [['pr-opened', 'ready-to-merge'], [], []]);
+  assert.deepEqual(run([[pr({ flag: 'K\u0045\u0323\u0054: merge refused'.replace('E', 'E') }), 6]])[0].kinds.includes('status-line'), true);
+});
