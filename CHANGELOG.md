@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.12.0
+
+- **You hear when a cloud session ends with its PR ready but not merged.** The cloud session merges its own PR when it
+  finishes; when that merge is refused, or it stops blocked, the PR sat ready and nobody was told (one waited 28
+  minutes). A PR that is not a draft, has no conflict, passed CI (or has none), has no question waiting and has not been
+  touched for 10 minutes now sends an urgent `ready-to-merge` to the session that started it, once per commit.
+- **A draft PR is no longer "waiting to merge".** Each open PR's row now says whether it is a draft and whether it was
+  found ready, so the band shows a draft, or a PR still being worked on, as the cloud's work, and only a ready one as
+  yours to merge.
+
 ## 1.11.0
 
 - **You hear when a blocked PR is ready again.** After a conflict or a failed CI was reported (and the hub asked the

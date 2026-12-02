@@ -35,7 +35,10 @@ sets in its tool shells. `track`, `watch` and `wait` start the hub when it is no
 - Branch session events: `pr-opened`, `merged`, `closed`, `gone`, `ci-failed`, `conflict` (urgent, once per head commit: the open PR of a tracked branch has merge conflicts with its
   base, GitHub's `mergeable_state` `dirty`, read with one cached PR call per open tracked PR; fields `pr`, `pr_url`, `head`,
   `base_ref` when it is a plain branch name), `conflict-resolved` (once, when a reported conflict is gone: any known merge state but `dirty`;
-  fields `pr`, `pr_url`, `head`, `merge_state`), `ci-fixed` (once, when CI passes after a reported failure), `question`, `question_unanswerable`
+  fields `pr`, `pr_url`, `head`, `merge_state`), `ci-fixed` (once, when CI passes after a reported failure), `ready-to-merge` (urgent, once per head: the open PR is not a
+  draft, GitHub's merge state is `clean` or `has_hooks`, CI passed or has none, no question waits, and nothing touched it for 10 min:
+  the cloud session, which merges its own PR when it finishes, ended without merging it; fields `pr`, `pr_url`, `head`,
+  `merge_state`, `ci`, `quiet_min`, `note`; the row's `ready` turns true and an open PR's row carries `draft`), `question`, `question_unanswerable`
   (an ask edited after it was reported), `question_stale` (see below), `question_waiting` (urgent: a question still has no
   answer 20 min after the hub first saw it, then every hour, at most 8 times; fields `pr`, `pr_url`, `waiting_min`,
   `reminder`; the person also gets a desktop notification each time), `no-push` (urgent, once: a track registered

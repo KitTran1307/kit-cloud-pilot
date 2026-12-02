@@ -14,6 +14,12 @@ export const FRESH_MS = 15 * 60_000; // a track with no branch counts as working
 // may be unable to push (the account's GitHub connection lapsed, or the Claude GitHub App lacks the repo) or be stuck
 // on something only its own page shows. Waiting for "stalled" (1 h) or "abandoned" (4 h) loses that time.
 export const NO_PUSH_MS = 20 * 60_000;
+// An open PR ready to merge (not a draft, no conflict, CI passed or none, no question waiting) that nothing has touched
+// this long: the cloud session merges its own PR at its end, so it ended without merging (its merge was refused or it
+// stopped "blocked"). Told once per head, urgently, to the session that started it (2026-12-02: PTH #76 sat 28 min).
+export const READY_QUIET_MS = 10 * 60_000;
+// GitHub mergeable_state words that let a PR merge now; 'unknown' (still computing) waits for the next poll.
+const MERGEABLE = new Set(['clean', 'has_hooks']);
 // A PR status line that needs the person: English words, or the protocol's original Vietnamese ones.
 const URGENT_TEXT = /WAITING FOR YOU|BLOCKED|CH\u1edc B\u1ea0N|K\u1eb8T/;
 
@@ -96,6 +102,20 @@ function ciEvent(track, pr, memo) {
   return [ev(track, 'ci-failed', { pr: pr.number, pr_url: pr.url, head: pr.headSha.slice(0, 9) }, true)];
 }
 
+// Every fact that lets the open PR merge now, whatever the session is doing.
+const mergeable = (pr) => pr.state === 'open' && !pr.draft && MERGEABLE.has(pr.mergeState) && (pr.ci === 'success' || pr.ci === '')
+  && !(pr.asks ?? []).length;
+
+function readyEvent(track, pr, memo, idle) {
+  if (!mergeable(pr) || memo.ready === pr.headSha || idle < READY_QUIET_MS) return [];
+  memo.ready = pr.headSha;
+  return [ev(track, 'ready-to-merge', {
+    pr: pr.number, pr_url: pr.url, head: pr.headSha.slice(0, 9), merge_state: pr.mergeState, ci: pr.ci || 'none',
+    quiet_min: Math.round(idle / 60000),
+    note: `This PR is ready to merge (not a draft, no conflict, CI ${pr.ci === 'success' ? 'passed' : 'none'}) and nothing touched it for ${Math.round(idle / 60000)} min. The cloud session merges its own PR when it finishes, so it most likely ended without merging (its merge was refused, or it stopped blocked). Check that it finished (its last PR comment or its page), then merge it as the person's rules say; a session still working pushes again and this is told again for the new head.`,
+  }, true)];
+}
+
 // A merge conflict, once per PR head (a new push that still conflicts is reported again). base_ref is a name from
 // GitHub: it is passed on only in the shape of a plain branch name.
 function conflictEvent(track, pr, memo) {
@@ -149,7 +169,9 @@ function branchTrack(track, now, nowMs) {
     active = false;
     view = { state: 'gone', detail: 'branch deleted' };
   } else {
+    const idle = nowMs - last;
     if (pr) events.push(...askEvents(track, pr, memo, nowMs), ...ciEvent(track, pr, memo), ...conflictEvent(track, pr, memo));
+    if (pr && idle < OPEN_PR_ABANDON_MS) events.push(...readyEvent(track, pr, memo, idle));
     const age = nowMs - track.createdMs;
     if (!pr && !memo.sawBranch && !memo.noPush && track.url && !track.discoveredBy && age >= (track.noPushMs ?? NO_PUSH_MS) && age < ABANDON_MS) {
       memo.noPush = true;
@@ -161,7 +183,6 @@ function branchTrack(track, now, nowMs) {
         note: `Nothing reached GitHub since this cloud session started: no branch, commit or PR. Most often the account that started it lost its GitHub connection on claude.ai (reconnect at ${RECONNECT_URL}); it can also be a missing Claude GitHub App on this repository, a prompt waiting on the session's own page, or a first push that is simply late (a long first build). Take the work over locally if the person's rules say so${track.briefFile ? ' (the brief is in brief_file)' : ''}; then stop the cloud session so it does not push later.`,
       }, true));
     }
-    const idle = nowMs - last;
     const limit = pr ? OPEN_PR_ABANDON_MS : ABANDON_MS;
     if (idle >= limit) {
       events.push(ev(track, 'abandoned', { idle_min: Math.round(idle / 60000), pr_url: pr?.url }, true));
@@ -175,7 +196,16 @@ function branchTrack(track, now, nowMs) {
       const mins = Math.round(idle / 60000);
       if (pr && (pr.asks ?? []).length) view = { state: 'question', detail: `PR #${pr.number} · asking` };
       else if (pr && pr.state === 'open' && staleNow(pr, nowMs).length) view = { state: 'question', detail: `PR #${pr.number} · answer is for an older commit` };
-      else if (pr) view = { state: 'pr', detail: `PR #${pr.number}${pr.ci === 'pending' ? ' · CI running' : pr.ci === 'failure' ? ' · CI failed' : pr.ci === 'success' ? ' · CI passed' : ''}${pr.mergeState === 'dirty' ? ' · conflicts' : ''}` };
+      else if (pr) {
+        // draft / ready tell the band whose move it is: a draft or a PR still being touched is the cloud's, a PR told
+        // as ready-to-merge (still mergeable, same head) is the local session's.
+        const ready = mergeable(pr) && memo.ready === pr.headSha;
+        view = {
+          state: 'pr',
+          detail: `PR #${pr.number}${pr.draft ? ' · draft' : ''}${pr.ci === 'pending' ? ' · CI running' : pr.ci === 'failure' ? ' · CI failed' : pr.ci === 'success' ? ' · CI passed' : ''}${pr.mergeState === 'dirty' ? ' · conflicts' : ''}${ready ? ' · ready to merge' : ''}`,
+          ...(pr.state === 'open' ? { draft: Boolean(pr.draft), ready } : {}),
+        };
+      }
       else if (idle >= 30 * 60_000) view = { state: 'silent', detail: br?.exists ? `silent ${mins} min` : `silent ${mins} min (nothing pushed)` };
       else view = { state: 'working', detail: br?.exists ? `pushed ${mins} min ago` : 'just started' };
     }

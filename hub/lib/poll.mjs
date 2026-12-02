@@ -97,7 +97,7 @@ export function currentPr(pr, track, tipSha) {
 function prFact(p) {
   return {
     number: p.number, state: p.state, merged: Boolean(p.merged_at), mergedSha: p.merge_commit_sha ?? null,
-    url: p.html_url, title: stripHidden(String(p.title ?? '')).slice(0, 200),
+    draft: p.draft === true, url: p.html_url, title: stripHidden(String(p.title ?? '')).slice(0, 200),
     flag: stripHidden(String(p.body ?? '').split('\n').find((l) => l.trim()) ?? '').slice(0, 300),
     author: p.user?.login ?? '', headSha: p.head?.sha ?? '', createdAt: p.created_at, closedAt: p.closed_at ?? null,
     updatedMs: toMs(p.updated_at), headRepo: headRepoOf(p), baseRef: typeof p.base?.ref === 'string' ? p.base.ref : '',
