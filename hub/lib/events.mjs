@@ -102,12 +102,24 @@ function ciEvent(track, pr, memo) {
   return [ev(track, 'ci-failed', { pr: pr.number, pr_url: pr.url, head: pr.headSha.slice(0, 9) }, true)];
 }
 
-// Every fact that lets the open PR merge now, whatever the session is doing.
-const mergeable = (pr) => pr.state === 'open' && !pr.draft && MERGEABLE.has(pr.mergeState) && (pr.ci === 'success' || pr.ci === '')
-  && !(pr.asks ?? []).length;
+// Every fact that lets the open PR merge now, whatever the session is doing; a question waiting (even one whose answer
+// is for an older head) means the session is not done.
+const mergeable = (pr, nowMs) => pr.state === 'open' && !pr.draft && MERGEABLE.has(pr.mergeState) && (pr.ci === 'success' || pr.ci === '')
+  && !(pr.asks ?? []).length && !staleNow(pr, nowMs).length;
 
-function readyEvent(track, pr, memo, idle) {
-  if (!mergeable(pr) || memo.ready === pr.headSha || idle < READY_QUIET_MS) return [];
+// Ready = mergeable for READY_QUIET_MS on this head AND nothing pushed or touched for as long: a CI that passes (or a
+// merge state GitHub computes) after a quiet stretch does not move updated_at, and the session may merge right then.
+// memo.mergeableSince is when this head was first seen mergeable; 'unknown' / '' merge states neither start nor reset it.
+function readyEvent(track, pr, memo, idle, nowMs) {
+  const since = memo.mergeableSince;
+  if (mergeable(pr, nowMs)) {
+    if (!since || since.head !== pr.headSha) memo.mergeableSince = { head: pr.headSha, ms: nowMs };
+  } else if (!(since?.head === pr.headSha && pr.state === 'open' && !pr.draft && ['', 'unknown', undefined].includes(pr.mergeState)
+    && (pr.ci === 'success' || pr.ci === '') && !(pr.asks ?? []).length && !staleNow(pr, nowMs).length)) {
+    delete memo.mergeableSince; // only a merge state not known yet, on the same head, keeps the clock
+  }
+  const s = memo.mergeableSince;
+  if (!s || s.head !== pr.headSha || memo.ready === pr.headSha || idle < READY_QUIET_MS || nowMs - s.ms < READY_QUIET_MS) return [];
   memo.ready = pr.headSha;
   return [ev(track, 'ready-to-merge', {
     pr: pr.number, pr_url: pr.url, head: pr.headSha.slice(0, 9), merge_state: pr.mergeState, ci: pr.ci || 'none',
@@ -171,7 +183,7 @@ function branchTrack(track, now, nowMs) {
   } else {
     const idle = nowMs - last;
     if (pr) events.push(...askEvents(track, pr, memo, nowMs), ...ciEvent(track, pr, memo), ...conflictEvent(track, pr, memo));
-    if (pr && idle < OPEN_PR_ABANDON_MS) events.push(...readyEvent(track, pr, memo, idle));
+    if (pr && idle < OPEN_PR_ABANDON_MS) events.push(...readyEvent(track, pr, memo, idle, nowMs));
     const age = nowMs - track.createdMs;
     if (!pr && !memo.sawBranch && !memo.noPush && track.url && !track.discoveredBy && age >= (track.noPushMs ?? NO_PUSH_MS) && age < ABANDON_MS) {
       memo.noPush = true;
@@ -197,13 +209,15 @@ function branchTrack(track, now, nowMs) {
       if (pr && (pr.asks ?? []).length) view = { state: 'question', detail: `PR #${pr.number} · asking` };
       else if (pr && pr.state === 'open' && staleNow(pr, nowMs).length) view = { state: 'question', detail: `PR #${pr.number} · answer is for an older commit` };
       else if (pr) {
-        // draft / ready tell the band whose move it is: a draft or a PR still being touched is the cloud's, a PR told
-        // as ready-to-merge (still mergeable, same head) is the local session's.
-        const ready = mergeable(pr) && memo.ready === pr.headSha;
+        // draft / ready / quiet tell the band whose move it is: a draft or a PR still being touched is the cloud's, a PR
+        // told as ready-to-merge (still mergeable, same head) is the local session's; quiet = untouched READY_QUIET_MS
+        // and not ready (blocked by a review, behind its base...): the band cannot say the cloud is still at it.
+        const ready = mergeable(pr, nowMs) && memo.ready === pr.headSha;
         view = {
           state: 'pr',
-          detail: `PR #${pr.number}${pr.draft ? ' · draft' : ''}${pr.ci === 'pending' ? ' · CI running' : pr.ci === 'failure' ? ' · CI failed' : pr.ci === 'success' ? ' · CI passed' : ''}${pr.mergeState === 'dirty' ? ' · conflicts' : ''}${ready ? ' · ready to merge' : ''}`,
-          ...(pr.state === 'open' ? { draft: Boolean(pr.draft), ready } : {}),
+          // "ready to merge" stands for "CI passed": the band's detail column is 16 to 26 wide.
+          detail: ready ? `PR #${pr.number} · ready to merge` : `PR #${pr.number}${pr.draft ? ' · draft' : ''}${pr.ci === 'pending' ? ' · CI running' : pr.ci === 'failure' ? ' · CI failed' : pr.ci === 'success' ? ' · CI passed' : ''}${pr.mergeState === 'dirty' ? ' · conflicts' : ''}`,
+          ...(pr.state === 'open' ? { draft: Boolean(pr.draft), ready, quiet: !ready && idle >= READY_QUIET_MS } : {}),
         };
       }
       else if (idle >= 30 * 60_000) view = { state: 'silent', detail: br?.exists ? `silent ${mins} min` : `silent ${mins} min (nothing pushed)` };

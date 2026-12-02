@@ -28,17 +28,19 @@ function run(steps) {
 
 test('a ready PR untouched for READY_QUIET_MS is told once as urgent ready-to-merge, and the view turns ready', () => {
   assert.equal(READY_QUIET_MS, 10 * MIN);
-  const got = run([[pr(), 6], [pr(), 14], [pr(), 15], [pr(), 30]]);
+  const got = run([[pr(), 6], [pr(), 14], [pr(), 16], [pr(), 30]]);
   assert.deepEqual(got.map((g) => g.kinds), [['pr-opened'], [], ['ready-to-merge'], []]);
   assert.deepEqual(got.map((g) => g.view.ready), [false, false, true, true]);
   const e = got[2].events[0];
   assert.equal(e.urgent, true);
   assert.equal(e.pr, 76);
   assert.equal(e.merge_state, 'clean');
-  assert.equal(e.quiet_min, 10);
+  assert.equal(e.quiet_min, 11);
   assert.match(e.note, /merge/);
-  assert.match(got[2].view.detail, /ready to merge/);
+  // Short enough for the band's narrowest detail column (16) to keep "ready".
+  assert.equal(got[2].view.detail, 'PR #76 · ready to merge');
   assert.equal(got[0].view.draft, false);
+  assert.deepEqual(got.map((g) => g.view.quiet), [false, false, false, false]);
 });
 
 test('a draft is never ready, and shows as a draft', () => {
@@ -67,7 +69,32 @@ test('a session still pushing is not ready; a new head is told again once it sta
 });
 
 test('a ready PR that stops being mergeable is not ready in the view, and is not told again for the same head', () => {
-  const got = run([[pr(), 16], [pr({ mergeState: 'dirty' }), 20], [pr(), 25]]);
-  assert.deepEqual(got.map((g) => g.kinds), [['pr-opened', 'ready-to-merge'], ['conflict'], ['conflict-resolved']]);
-  assert.deepEqual(got.map((g) => g.view.ready), [true, false, true]);
+  const got = run([[pr(), 6], [pr(), 16], [pr({ mergeState: 'dirty' }), 20], [pr(), 25], [pr(), 40]]);
+  assert.deepEqual(got.map((g) => g.kinds), [['pr-opened'], ['ready-to-merge'], ['conflict'], ['conflict-resolved'], []]);
+  assert.deepEqual(got.map((g) => g.view.ready), [false, true, false, true, true]);
+});
+
+// Review 2026-12-02: CI passing does not move updated_at, so a long CI made the PR "ready" the moment it passed, while
+// the session was about to merge it itself. The clock runs from the first poll that saw this head mergeable.
+test('ready counts from when the PR became mergeable, not from the last push', () => {
+  const got = run([[pr({ ci: 'pending' }), 3], [pr({ ci: 'pending' }), 12], [pr(), 16], [pr(), 24], [pr(), 27]]);
+  assert.deepEqual(got.map((g) => g.kinds), [['pr-opened'], [], [], [], ['ready-to-merge']]);
+  // A merge state GitHub is still computing neither starts nor resets the clock.
+  const u = run([[pr(), 6], [pr({ mergeState: 'unknown' }), 10], [pr(), 16]]);
+  assert.deepEqual(u.map((g) => g.kinds), [['pr-opened'], [], ['ready-to-merge']]);
+  // A merge state that blocks does reset it.
+  const b = run([[pr(), 6], [pr({ mergeState: 'blocked' }), 10], [pr(), 16], [pr(), 26]]);
+  assert.deepEqual(b.map((g) => g.kinds), [['pr-opened'], [], [], ['ready-to-merge']]);
+});
+
+test('an answer for an older head still waiting: not ready (the session waits on it)', () => {
+  const stale = { staleAsks: [{ id: 'q1', commentId: 9, sha: 'x', author: 'kit', answeredHead: 'zzzzzzzzz', text: 'which?' }], headSeenMs: T0 + 5 * MIN };
+  const got = run([[pr(stale), 6], [pr(stale), 20], [pr(stale), 40]]);
+  assert.ok(got.flatMap((g) => g.kinds).includes('question_stale'));
+  assert.ok(!got.flatMap((g) => g.kinds).includes('ready-to-merge'));
+});
+
+test('quiet: an open non-draft PR untouched READY_QUIET_MS that is not ready (a review blocks it) says so', () => {
+  const got = run([[pr({ mergeState: 'blocked' }), 8], [pr({ mergeState: 'blocked' }), 40]]);
+  assert.deepEqual(got.map((g) => [g.view.ready, g.view.quiet]), [[false, false], [false, true]]);
 });

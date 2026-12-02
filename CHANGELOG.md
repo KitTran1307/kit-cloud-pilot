@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.12.1
+
+- `ready-to-merge` now waits 10 minutes from when the PR became mergeable on its latest commit, not only from the last
+  push: a CI that passes after a long run no longer makes a PR "ready" while the cloud session is about to merge it. A
+  question whose answer was for an older commit also holds it back.
+- An open PR's row says `quiet` when it is untouched for 10 minutes but cannot merge (a review or its base blocks it),
+  and "ready to merge" is short enough for narrow columns.
+
 ## 1.12.0
 
 - **You hear when a cloud session ends with its PR ready but not merged.** The cloud session merges its own PR when it
