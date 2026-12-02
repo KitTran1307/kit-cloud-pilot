@@ -45,7 +45,8 @@ test('a ready PR untouched for READY_QUIET_MS is told once as urgent ready-to-me
 
 test('a draft is never ready, and shows as a draft', () => {
   const got = run([[pr({ draft: true }), 6], [pr({ draft: true }), 60]]);
-  assert.deepEqual(got.map((g) => g.kinds), [['pr-opened'], []]);
+  // 1.13: a draft wakes nobody (pr-opened waits until it is marked ready).
+  assert.deepEqual(got.map((g) => g.kinds), [[], []]);
   assert.equal(got[1].view.draft, true);
   assert.equal(got[1].view.ready, false);
   assert.match(got[1].view.detail, /draft/);
@@ -97,4 +98,36 @@ test('an answer for an older head still waiting: not ready (the session waits on
 test('quiet: an open non-draft PR untouched READY_QUIET_MS that is not ready (a review blocks it) says so', () => {
   const got = run([[pr({ mergeState: 'blocked' }), 8], [pr({ mergeState: 'blocked' }), 40]]);
   assert.deepEqual(got.map((g) => [g.view.ready, g.view.quiet]), [[false, false], [false, true]]);
+});
+
+test('1.13: a draft PR wakes nobody; pr-opened comes when it is marked ready, or a draft merged as it is still reports merged', () => {
+  const got = run([[pr({ draft: true, ci: '' }), 6], [pr({ draft: true }), 8], [pr({ draft: false, updatedMs: T0 + 9 * MIN }), 9]]);
+  assert.deepEqual(got.map((g) => g.kinds), [[], [], ['pr-opened']]);
+  assert.equal(got[0].view.draft, true);
+  assert.equal(got[0].view.state, 'pr');
+  const merged = run([[pr({ draft: true }), 6], [pr({ draft: true, state: 'closed', merged: true, mergedSha: 'bbbbbbbb' }), 9]]);
+  assert.deepEqual(merged.map((g) => g.kinds), [[], ['pr-opened', 'merged']]);
+});
+
+test('1.13: a status line that needs someone (KẸT / BLOCKED) is told at once, urgently, once per wording (PTH #76, #78)', () => {
+  const blocked = 'KẸT: merge refused by the permission check, local session merges';
+  const got = run([[pr({ flag: '## Summary' }), 6], [pr({ flag: blocked, updatedMs: T0 + 7 * MIN }), 7], [pr({ flag: blocked, updatedMs: T0 + 7 * MIN }), 8], [pr({ flag: 'BLOCKED: CI secret missing', updatedMs: T0 + 9 * MIN }), 9]]);
+  assert.deepEqual(got.map((g) => g.kinds), [['pr-opened'], ['status-line'], [], ['status-line']]);
+  assert.equal(got[1].events[0].urgent, true);
+  assert.equal(got[1].events[0].untrusted_text, blocked);
+  assert.equal('text' in got[1].events[0], false);
+  // A first sight that already says KẸT is told too; an ordinary line is not.
+  assert.deepEqual(run([[pr({ flag: 'KẸT: x' }), 6]])[0].kinds, ['pr-opened', 'status-line']);
+  assert.deepEqual(run([[pr({ flag: 'Fixes the header' }), 6]])[0].kinds, ['pr-opened']);
+});
+
+test('1.13: a session that says DONE / XONG with its PR mergeable gets ready-to-merge without the quiet stretch, with its status', () => {
+  const got = run([[pr({ flag: 'XONG: verified, merge was refused' }), 6], [pr({ flag: 'XONG: verified, merge was refused' }), 7]]);
+  assert.deepEqual(got.map((g) => g.kinds), [['pr-opened', 'ready-to-merge'], []]);
+  const e = got[0].events[1];
+  assert.equal(e.urgent, true);
+  assert.equal(e.untrusted_status, 'XONG: verified, merge was refused');
+  assert.match(e.note, /finished/);
+  // Not mergeable (CI running): still nothing, whatever the status says.
+  assert.deepEqual(run([[pr({ flag: 'DONE', ci: 'pending' }), 6], [pr({ flag: 'DONE', ci: 'pending' }), 30]]).flatMap((g) => g.kinds), ['pr-opened']);
 });

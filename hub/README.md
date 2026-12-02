@@ -32,14 +32,14 @@ sets in its tool shells. `track`, `watch` and `wait` start the hub when it is no
 - Each repo is read with its owner's own `gh` login when `gh` holds several accounts, else the active one. Tokens stay
   in memory (passed to `gh` as `GH_TOKEN`), never written or logged. A 404 on a PR list is an error (no access), never
   "no PRs".
-- Branch session events: `pr-opened`, `merged`, `closed`, `gone`, `ci-failed`, `conflict` (urgent, once per head commit: the open PR of a tracked branch has merge conflicts with its
+- Branch session events: `pr-opened` (not for a draft: told when the PR is marked ready, or merged as a draft), `merged`, `closed`, `gone`, `ci-failed`, `conflict` (urgent, once per head commit: the open PR of a tracked branch has merge conflicts with its
   base, GitHub's `mergeable_state` `dirty`, read with one cached PR call per open tracked PR; fields `pr`, `pr_url`, `head`,
   `base_ref` when it is a plain branch name), `conflict-resolved` (once, when a reported conflict is gone: any known merge state but `dirty`;
   fields `pr`, `pr_url`, `head`, `merge_state`), `ci-fixed` (once, when CI passes after a reported failure), `ready-to-merge` (urgent, once per head: the open PR is not a
   draft, GitHub's merge state is `clean` or `has_hooks`, CI passed or has none, no question waits, and for 10 min it has been
   mergeable on this head and nothing touched it: the cloud session, which merges its own PR when it finishes, ended without merging it; fields `pr`, `pr_url`, `head`,
-  `merge_state`, `ci`, `quiet_min`, `note`; the row's `ready` turns true; an open PR's row carries `draft`, and `quiet` when it is untouched 10 min but not ready), `question`, `question_unanswerable`
-  (an ask edited after it was reported), `question_stale` (see below), `question_waiting` (urgent: a question still has no
+  `merge_state`, `ci`, `quiet_min`, `note`, `untrusted_status` (the PR body's first line, when there is one); a status line that starts with `DONE` / `XONG` needs no 10 min wait; the row's `ready` turns true; an open PR's row carries `draft`, and `quiet` when it is untouched 10 min but not ready), `question`, `question_unanswerable`
+  (an ask edited after it was reported), `status-line` (urgent, once per wording: the open PR's first body line now reads `KẸT` / `BLOCKED` / `WAITING FOR YOU` / `CHỜ BẠN`, e.g. the session's own merge was refused; `untrusted_text`), `question_stale` (see below), `question_waiting` (urgent: a question still has no
   answer 20 min after the hub first saw it, then every hour, at most 8 times; fields `pr`, `pr_url`, `waiting_min`,
   `reminder`; the person also gets a desktop notification each time), `no-push` (urgent, once: a track registered
   with its session link saw no branch, commit or PR 20 min after it was made, or `CLOUD_PILOT_NO_PUSH_MIN`; see

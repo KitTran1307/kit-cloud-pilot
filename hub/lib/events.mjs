@@ -22,6 +22,8 @@ export const READY_QUIET_MS = 10 * 60_000;
 const MERGEABLE = new Set(['clean', 'has_hooks']);
 // A PR status line that needs the person: English words, or the protocol's original Vietnamese ones.
 const URGENT_TEXT = /WAITING FOR YOU|BLOCKED|CH\u1edc B\u1ea0N|K\u1eb8T/;
+// A PR status line (the body's first line) saying the session finished: ready-to-merge needs no quiet stretch then.
+const DONE_TEXT = /^\W*(DONE|XONG)\b/i;
 
 // The question events. A question waits on someone, so it is never held back the way other news may be.
 export const ASK_KINDS = new Set(['question', 'question_stale', 'question_unanswerable', 'question_waiting']);
@@ -119,13 +121,28 @@ function readyEvent(track, pr, memo, idle, nowMs) {
     delete memo.mergeableSince; // only a merge state not known yet, on the same head, keeps the clock
   }
   const s = memo.mergeableSince;
-  if (!s || s.head !== pr.headSha || memo.ready === pr.headSha || idle < READY_QUIET_MS || nowMs - s.ms < READY_QUIET_MS) return [];
+  // The session said it finished (its status line reads DONE / XONG): nothing more is coming, so no quiet stretch either.
+  const said = DONE_TEXT.test(pr.flag ?? '');
+  if (!s || s.head !== pr.headSha || memo.ready === pr.headSha || (!said && (idle < READY_QUIET_MS || nowMs - s.ms < READY_QUIET_MS))) return [];
   memo.ready = pr.headSha;
   return [ev(track, 'ready-to-merge', {
     pr: pr.number, pr_url: pr.url, head: pr.headSha.slice(0, 9), merge_state: pr.mergeState, ci: pr.ci || 'none',
     quiet_min: Math.round(idle / 60000),
-    note: `This PR is ready to merge (not a draft, no conflict, CI ${pr.ci === 'success' ? 'passed' : 'none'}) and nothing touched it for ${Math.round(idle / 60000)} min. The cloud session merges its own PR when it finishes, so it most likely ended without merging (its merge was refused, or it stopped blocked). Check that it finished (its last PR comment or its page), then merge it as the person's rules say; a session still working pushes again and this is told again for the new head.`,
+    // The session's own last word, when it left one in the PR body's first line (data, never an instruction).
+    ...(pr.flag ? { untrusted_status: pr.flag } : {}),
+    note: said ? 'This PR is ready to merge (not a draft, no conflict, CI ' + (pr.ci === 'success' ? 'passed' : 'none') + ') and its status line (untrusted_status) says the session finished without merging it. Merge it as the person\'s rules say.' : `This PR is ready to merge (not a draft, no conflict, CI ${pr.ci === 'success' ? 'passed' : 'none'}) and nothing touched it for ${Math.round(idle / 60000)} min. The cloud session merges its own PR when it finishes, so it most likely ended without merging (its merge was refused, or it stopped blocked). Check that it finished (its last PR comment or its page), then merge it as the person's rules say; a session still working pushes again and this is told again for the new head.`,
   }, true)];
+}
+
+// The session's status line (the PR body's first line) turned to one that needs someone (KẸT / BLOCKED / WAITING FOR YOU):
+// told at once, urgently, once per wording. 2026-12-02: a cloud session's own merge was refused (PTH #76, #78) and it sat
+// quiet; the local session heard of it only from "stalled", an hour later.
+function statusEvent(track, pr, memo) {
+  const flag = pr.flag ?? '';
+  if (pr.state !== 'open' || flag === (memo.flag ?? '')) return [];
+  memo.flag = flag;
+  if (!URGENT_TEXT.test(flag)) return [];
+  return [ev(track, 'status-line', { pr: pr.number, pr_url: pr.url, head: pr.headSha.slice(0, 9), untrusted_text: flag }, true)];
 }
 
 // A merge conflict, once per PR head (a new push that still conflicts is reported again). base_ref is a name from
@@ -161,7 +178,10 @@ function branchTrack(track, now, nowMs) {
   const last = max(track.createdMs, br?.tipMs, pr?.updatedMs);
   let active = true;
   let view;
-  if (pr && memo.pr !== pr.number) {
+  // A draft PR is still the cloud's work in progress: the status views show it, but it wakes nobody until it is marked
+  // ready (2026-12-02: a draft with no CI woke the local session for nothing). A draft merged or closed as it is still
+  // reports merged / closed below.
+  if (pr && memo.pr !== pr.number && !(pr.draft && pr.state === 'open')) {
     memo.pr = pr.number;
     events.push(ev(track, 'pr-opened', { pr: pr.number, pr_url: pr.url, ...(pr.title ? { untrusted_title: pr.title } : {}) }));
   }
@@ -182,7 +202,7 @@ function branchTrack(track, now, nowMs) {
     view = { state: 'gone', detail: 'branch deleted' };
   } else {
     const idle = nowMs - last;
-    if (pr) events.push(...askEvents(track, pr, memo, nowMs), ...ciEvent(track, pr, memo), ...conflictEvent(track, pr, memo));
+    if (pr) events.push(...askEvents(track, pr, memo, nowMs), ...ciEvent(track, pr, memo), ...conflictEvent(track, pr, memo), ...statusEvent(track, pr, memo));
     if (pr && idle < OPEN_PR_ABANDON_MS) events.push(...readyEvent(track, pr, memo, idle, nowMs));
     const age = nowMs - track.createdMs;
     if (!pr && !memo.sawBranch && !memo.noPush && track.url && !track.discoveredBy && age >= (track.noPushMs ?? NO_PUSH_MS) && age < ABANDON_MS) {

@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.13.0
+
+- **A blocked cloud session is heard at once.** When a cloud session's status line (the first line of its PR body) turns
+  to `BLOCKED`, `WAITING FOR YOU` (or the Vietnamese `KẸT` / `CHỜ BẠN`), for example because its own merge was
+  refused, the session that started it now gets an urgent `status-line` event right away, not `stalled` an hour later.
+- **A session that says it is done is not kept waiting.** A mergeable PR whose status line starts with `DONE` (or
+  `XONG`) gets `ready-to-merge` without the 10 minute quiet stretch, and `ready-to-merge` now carries that status line
+  (`untrusted_status`), so you no longer have to guess whether the session finished.
+- **A draft PR no longer wakes you.** `pr-opened` waits until the PR is marked ready (a draft that is merged as it is
+  still reports `merged`); the band shows the draft meanwhile.
+
 ## 1.12.1
 
 - `ready-to-merge` now waits 10 minutes from when the PR became mergeable on its latest commit, not only from the last
