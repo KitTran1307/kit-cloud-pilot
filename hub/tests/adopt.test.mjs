@@ -67,14 +67,16 @@ test('a started track follows claude/<slug>-<random>: no false stalled, merged b
   assert.equal(tr.branch, 'claude/fix-login-a1-968lrs');
   assert.equal(tr.requestedBranch, 'claude/fix-login');
   assert.equal(tr.deleteMerged, true);
-  assert.deepEqual(takeReady(p, 'S1', { nowMs: T0 + 12 * MIN }).map((e) => e.kind), ['pr-opened']);
+  // 1.15.0: pr-opened alone wakes nobody: it stays queued and goes along with the next event that needs the session.
+  assert.equal(takeReady(p, 'S1', { nowMs: T0 + 12 * MIN }), null);
+  assert.deepEqual(readJson(`${p.queues}/S1.json`, []).map((e) => e.kind), ['pr-opened']);
   // pushes keep coming: no stalled at +70 min
   refs['claude/fix-login-a1-968lrs'] = T0 + 60 * MIN;
   pollOnce(p, { api: api, nowMs: T0 + 70 * MIN, aliveFn: (pid) => pid === 11, notify: () => {} });
   assert.equal(takeReady(p, 'S1', { nowMs: T0 + 72 * MIN }), null, 'no stalled while the real branch moves');
   merged = true;
   pollOnce(p, { api: api, nowMs: T0 + 101 * MIN, aliveFn: (pid) => pid === 11, notify: () => {} });
-  assert.deepEqual(takeReady(p, 'S1', { nowMs: T0 + 101 * MIN }).map((e) => e.kind), ['merged']);
+  assert.deepEqual(takeReady(p, 'S1', { nowMs: T0 + 101 * MIN }).map((e) => e.kind), ['pr-opened', 'merged']);
   assert.deepEqual(api.deleted, [`repos/${REPO}/git/refs/heads/claude/fix-login-a1-968lrs`]);
   tr = readJson(p.tracked, []).find((x) => x.id === t.id);
   assert.equal(tr.active, false);

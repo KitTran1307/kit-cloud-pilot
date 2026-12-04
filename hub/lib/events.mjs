@@ -30,6 +30,13 @@ const nfc = (s) => String(s ?? '').normalize('NFC');
 
 // The question events. A question waits on someone, so it is never held back the way other news may be.
 export const ASK_KINDS = new Set(['question', 'question_stale', 'question_unanswerable', 'question_waiting']);
+
+// News that needs nobody to act (2026-12-04, measured on 312 wakes: 42% ended with "nothing to do"): a PR opened, a
+// conflict or CI failure solved, a branch gone, and a conflict or failed CI the hub already sent back to the cloud
+// session itself (autofix). It never wakes a session by itself, never toasts and never makes a session count as deaf;
+// it stays queued and rides along with the next event that does need someone.
+const INFO_KINDS = new Set(['pr-opened', 'conflict-resolved', 'ci-fixed', 'gone']);
+export const isInfoEvent = (e) => INFO_KINDS.has(e?.kind) || ((e?.kind === 'conflict' || e?.kind === 'ci-failed') && e?.autofix?.sent === true);
 // A question still unanswered is told again (question_waiting): first after this long, then at this interval, at most
 // this many times. The first question event can be missed (a toast while away, a session that ended); this cannot.
 export const ASK_REMIND_FIRST_MS = 20 * 60_000;
@@ -61,8 +68,9 @@ const askContext = (pr) => ({
   ...(pr.agent_config_check ? { agent_config_check: pr.agent_config_check } : {}),
 });
 
-// Each ask once; an ask edited after it was reported is reported again (as unanswerable). An ask answered for an older
-// PR head is reported once per current head (as stale): it needs a new answer.
+// Each ask once; an ask edited after it was reported is reported again (as unanswerable). An ask answered for a commit
+// the current PR head is not built on (a rebase or force-push) is reported once per current head (as stale): it needs a
+// new answer.
 function askEvents(track, pr, memo, nowMs) {
   const out = [];
   const seen = new Set((memo.asks ?? []).map((k) => (typeof k === 'number' ? `${k}:o` : k))); // older memos held bare ids
@@ -84,7 +92,7 @@ function askEvents(track, pr, memo, nowMs) {
     out.push(ev(track, 'question_stale', {
       pr: pr.number, pr_url: pr.url, id: a.id, ask_comment_id: a.commentId, question_sha256: a.sha, ask_author: a.author,
       untrusted_question: a.text, head: pr.headSha.slice(0, 9), answered_head: String(a.answeredHead ?? '').slice(0, 9),
-      note: 'The answer already given was signed for an earlier commit of the PR, and the cloud session accepts an answer only for the PR head it sees: it cannot use that one. If it is still waiting, answer again for the current head.',
+      note: 'The answer already given was signed for a commit the PR head is no longer built on (the branch was rebased or force-pushed since), and the cloud session accepts an answer only for its current head or a commit that head is built on: it cannot use that one. If it is still waiting, answer again for the current head.',
       ...askContext(pr),
     }, true));
   }
@@ -100,7 +108,9 @@ function askEvents(track, pr, memo, nowMs) {
 // The PR with only the asks that still wait (1.14.0, 2026-12-02: PTH #81 read "asking" for hours after the session had
 // its answer). An ask is handled when the local session sent the cloud session a follow-up after it was asked
 // (`cloud-pilot nudge`: track.handledMs), or, for an ask whose answer is for an older commit, when the session pushed
-// again after that was told: a session waiting on an answer does not push (cloud policy), one that pushes went on.
+// again after that was told. Since 1.15.0 a session keeps pushing while it waits, but never rewrites its branch (cloud
+// policy), and an answer stays good for commits built on the answered one: an ask is stale only after a rebase or
+// force-push, which a waiting session does not do, so a session that rebased and pushes on went on.
 function openAsks(pr, memo, track) {
   if (!pr) return pr;
   const handledMs = Number(track.handledMs) || 0;
@@ -172,6 +182,37 @@ function statusEvent(track, pr, memo) {
   return [ev(track, 'status-line', { pr: pr.number, pr_url: pr.url, head: pr.headSha.slice(0, 9), untrusted_text: flag }, true)];
 }
 
+// A conflict or failed CI the hub sent back to the cloud session (autofix) is news that needs nobody (isInfoEvent), but
+// "sent" only means the notice was dispatched: the send may fail later, or the session may not act on it. Review
+// 2026-12-04: so when the same state still holds on the same PR head AUTOFIX_GRACE_MS after the notice
+// (memo.autofixWatch, written by the hub when it sends one), it is told once more, urgently and as not handled.
+export const AUTOFIX_GRACE_MS = 30 * 60_000;
+const AUTOFIX_STALE_REASON = 'still the same 30 min after the notice';
+function autofixFollowUp(track, pr, memo, nowMs) {
+  const out = [];
+  const watch = { ...(memo.autofixWatch ?? {}) };
+  for (const [kind, w] of Object.entries(watch)) {
+    const flagged = kind === 'conflict' ? memo.conflict : memo.ciFailed;
+    // Solved, or a new push (its own state, its own event): nothing to follow up.
+    if (pr.state !== 'open' || pr.headSha !== w.head || flagged !== w.head) { delete watch[kind]; continue; }
+    // Not known to be the same state right now (CI re-running, merge state still computing): look again next poll.
+    const same = kind === 'conflict' ? pr.mergeState === 'dirty' : pr.ci === 'failure';
+    if (!same || nowMs - w.ms < AUTOFIX_GRACE_MS) continue;
+    delete watch[kind];
+    const key = `${kind}:${w.head}`;
+    if ((memo.autofixFollowed ?? []).includes(key)) continue; // never twice for the same head
+    memo.autofixFollowed = [...(memo.autofixFollowed ?? []), key].slice(-50);
+    const base = pr.baseRef;
+    const safe = kind === 'conflict' && typeof base === 'string' && base.length <= 100 && /^[\w./-]+$/.test(base) && !base.includes('..') && !/^[-/]/.test(base);
+    out.push(ev(track, kind, {
+      pr: pr.number, pr_url: pr.url, head: pr.headSha.slice(0, 9), ...(safe ? { base_ref: base } : {}),
+      autofix: { sent: false, reason: AUTOFIX_STALE_REASON },
+    }, true));
+  }
+  if (Object.keys(watch).length) memo.autofixWatch = watch; else delete memo.autofixWatch;
+  return out;
+}
+
 // A merge conflict, once per PR head (a new push that still conflicts is reported again). base_ref is a name from
 // GitHub: it is passed on only in the shape of a plain branch name.
 function conflictEvent(track, pr, memo) {
@@ -235,6 +276,7 @@ function branchTrack(track, now, nowMs) {
   } else {
     const idle = nowMs - last;
     if (pr) events.push(...askEvents(track, pr, memo, nowMs), ...ciEvent(track, pr, memo), ...conflictEvent(track, pr, memo), ...statusEvent(track, pr, memo));
+    if (pr) events.push(...autofixFollowUp(track, pr, memo, nowMs));
     if (pr && idle < OPEN_PR_ABANDON_MS) events.push(...readyEvent(track, pr, memo, idle, nowMs));
     const age = nowMs - track.createdMs;
     if (!pr && !memo.sawBranch && !memo.noPush && track.url && !track.discoveredBy && age >= (track.noPushMs ?? NO_PUSH_MS) && age < ABANDON_MS) {

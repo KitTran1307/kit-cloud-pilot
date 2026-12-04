@@ -175,16 +175,34 @@ describe('title', () => {
     assert.equal(defaultTitle('---\n```\n## Add dark mode\nbody'), 'Add dark mode');
     assert.equal(defaultTitle('   \n\n'), '');
   });
-  test('at most 200 characters, without splitting a character', () => {
-    assert.equal(defaultTitle('x'.repeat(500)).length, 200);
-    const emoji = defaultTitle('a\u{1F600}'.repeat(300));
-    assert.equal(Array.from(emoji).length, 200);
-    assert.ok(!/[\ud800-\udbff]$/.test(emoji));
-  });
   test('an explicit title wins, trimmed and cut', () => {
     assert.equal(makeTitle('  My title ', 'Brief line'), 'My title');
     assert.equal(makeTitle('', 'Brief line'), 'Brief line');
     assert.equal(makeTitle(undefined, 'Brief line'), 'Brief line');
+    assert.equal(makeTitle('y'.repeat(300), 'b').length, 200);
+  });
+  test('1.15.0: the first markdown heading within 30 lines wins over a long instruction line; not one inside a code fence', () => {
+    const brief = 'Repo shop (acme/shop). Branch: claude/pricing — create it from main, push it every 30 min.\n\n# Fix the pricing table\n\nBody';
+    assert.equal(defaultTitle(brief), 'Fix the pricing table');
+    assert.equal(defaultTitle('Intro line\n```bash\n# install deps\nnpm ci\n```\n## Real title ##\n'), 'Real title');
+    assert.equal(defaultTitle('Intro line\n```bash\n# install deps\n```\n'), 'Intro line');
+    const late = `${'line\n'.repeat(30)}# Too far down`;
+    assert.equal(defaultTitle(late), 'line');
+    assert.equal(defaultTitle('#hashtag is not a heading\nmore'), 'hashtag is not a heading');
+  });
+  test('1.15.0: with no heading, the first line is cut at the first sentence end that leaves at least 12 characters', () => {
+    assert.equal(defaultTitle('Repo X (Y). Branch: claude/z \u2014 create it from main, push it'), 'Repo X (Y). Branch: claude/z');
+    assert.equal(defaultTitle('Fix the pricing table. Then add tests.'), 'Fix the pricing table');
+    assert.equal(defaultTitle('Migrate the database; keep the old one'), 'Migrate the database');
+    assert.equal(defaultTitle('Fix it. Now.'), 'Fix it. Now.', 'no cut leaves 12 characters');
+    assert.equal(defaultTitle('Version 1.15.0 ships today'), 'Version 1.15.0 ships today', 'a dot inside a word is no sentence end');
+  });
+  test('1.15.0: a default title is at most 100 characters; an explicit one keeps 200', () => {
+    assert.equal(defaultTitle('x'.repeat(500)).length, 100);
+    assert.equal(defaultTitle(`# ${'h'.repeat(300)}`).length, 100);
+    const emoji = defaultTitle('a\u{1F600}'.repeat(300));
+    assert.equal(Array.from(emoji).length, 100);
+    assert.ok(!/[\ud800-\udbff]$/.test(emoji));
     assert.equal(makeTitle('y'.repeat(300), 'b').length, 200);
   });
 });

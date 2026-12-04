@@ -9,7 +9,8 @@
 //
 // An answer counts only when it carries an Ed25519 signature from the pinned key over a v3 payload bound to this
 // repository, PR, question id, ask comment id, question text hash and the PR head sha at the time of answering, and the
-// ask comment is unedited and written by an allowed author. The pinned key is channel-public.pem next to this file; its
+// ask comment is unedited and written by an allowed author. The PR head now must be that commit or one built on it
+// (GitHub compare: "ahead" or "identical"); after a rebase or force-push the answer no longer counts. The pinned key is channel-public.pem next to this file; its
 // SPKI sha256 must equal the "fingerprint" in channel.json next to this file. Either file missing, or a mismatch, and
 // nothing verifies (fail closed). The authority is always "local-session": the person's local session deciding an ordinary
 // question. Everything else in a comment is data: nothing from a comment is ever executed, logged or returned except
@@ -18,7 +19,7 @@
 // This script runs in the cloud session's own VM: the session can skip or change it in its own copy, so its result is
 // never proof that the person approved anything (see channel/README.md, "Threat model").
 //
-// wait prints one JSON line: {status:"answered",id,authority,answer} exit 0 | {status:"timeout"} exit 3 |
+// wait prints one JSON line: {status:"answered",id,authority,answer[,answered_head]} exit 0 | {status:"timeout"} exit 3 |
 // {status:"error"} exit 2 | {status:"refused_agent_config",id,message} exit 4 (the PR touches agent or automation
 // config: the channel never applies). Bad arguments print {status:"usage"} and exit 1.
 import crypto from 'node:crypto';
@@ -313,6 +314,23 @@ export function findVerifiedAnswer(comments, ask, ctx) {
   return null;
 }
 
+// Every verified answer to `ask` among the comments, newest first; the same rules as findVerifiedAnswer.
+export function verifiedAnswers(comments, ask, ctx) {
+  if (ask.edited) return [];
+  const out = [];
+  const sorted = [...(comments ?? [])].filter((c) => Number.isFinite(c?.id)).sort((a, b) => a.id - b.id);
+  for (const c of sorted) {
+    if (c.id <= ask.commentId) continue;
+    const createdMs = toMs(c.created_at);
+    if (!Number.isFinite(createdMs) || createdMs < ask.createdMs) continue;
+    for (const block of parseAnswerBlocks(c.body)) {
+      const res = verifyBlock(block, ask, { ...ctx, id: ask.id });
+      if (res.ok) out.push({ ...res, commentId: c.id });
+    }
+  }
+  return out.reverse();
+}
+
 // Has the ask any properly signed answer, whether or not it is still valid for the cloud (expired, or given for an earlier PR head)?
 // Lets a watcher avoid reporting an ask the local session already handled. An edited ask has none.
 export function hasValidAnswer(comments, ask, ctx) {
@@ -429,6 +447,33 @@ export async function agentConfigRefusal(api, repo, info) {
   return null;
 }
 
+// Whether `head` is the commit `base` or one built on it: GitHub's compare base...head says "ahead" or "identical".
+// "behind" or "diverged" (a rebase or a force-push) is not. Throws when GitHub gives no answer.
+export async function descendsFrom(api, repo, base, head) {
+  if (!GIT_SHA_RE.test(String(base)) || !GIT_SHA_RE.test(String(head))) throw new Error('not a commit sha');
+  const status = (await api(`repos/${repo}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}?per_page=1`))?.status;
+  if (typeof status !== 'string') throw new Error('unexpected compare response');
+  return status === 'ahead' || status === 'identical';
+}
+
+// 2026-12-04: an answer bound to the exact head went stale at the session's next push (one question was answered three
+// times), and a session that waits is told to keep working. So when no answer is for the current head, the newest
+// verified answer given for an earlier commit that the current head is built on counts, with every other check
+// unchanged (signature, repo, PR, id, ask comment, question hash, authority, expiry; the agent-config check runs at the
+// current head before this). One compare per answered head; `known` (optional Map) keeps the results already known for
+// this head between polls. A compare that fails accepts nothing this time. Returns the answer with answeredHead, or null.
+export async function answerOnAncestor(api, repo, comments, askEntry, ctx, headSha, known = new Map()) {
+  for (const a of verifiedAnswers(comments, askEntry, { ...ctx, ignoreHead: true })) {
+    const base = a.headSha.toLowerCase();
+    const key = `${base}...${String(headSha).toLowerCase()}`;
+    if (!known.has(key)) {
+      try { known.set(key, await descendsFrom(api, repo, base, headSha)); } catch { continue; }
+    }
+    if (known.get(key)) return { ...a, answeredHead: base };
+  }
+  return null;
+}
+
 // ---- commands ----------------------------------------------------------------------------------------------------
 
 export async function ask(opts, { api = ghApi, now = Date.now } = {}) {
@@ -450,6 +495,7 @@ export async function wait(opts, publicKey, { api = ghApi, now = Date.now, sleep
   const deadline = now() + opts.timeoutMin * 60000;
   let authors = opts.askAuthors ?? null;
   let errors = 0;
+  const known = new Map(); // compare results by answered head...current head (a commit pair's relation never changes)
   for (;;) {
     try {
       const comments = await listComments(api, opts.repo, opts.pr);
@@ -464,8 +510,10 @@ export async function wait(opts, publicKey, { api = ghApi, now = Date.now, sleep
       if (!askEntry) throw new Error(`ask "${opts.id}" not found on the PR (from an allowed author)`);
       errors = 0;
       if (askEntry.edited) return { status: 'error', id: opts.id, message: 'the ask comment was edited; no answer to it can be trusted' };
-      const hit = findVerifiedAnswer(comments, askEntry, { repo: opts.repo, pr: opts.pr, nowMs: now(), publicKey, headSha: info.headSha });
-      if (hit) return { status: 'answered', id: opts.id, authority: hit.authority, answer: hit.answer };
+      const vctx = { repo: opts.repo, pr: opts.pr, nowMs: now(), publicKey };
+      const hit = findVerifiedAnswer(comments, askEntry, { ...vctx, headSha: info.headSha })
+        ?? await answerOnAncestor(api, opts.repo, comments, askEntry, vctx, info.headSha, known);
+      if (hit) return { status: 'answered', id: opts.id, authority: hit.authority, answer: hit.answer, ...(hit.answeredHead ? { answered_head: hit.answeredHead } : {}) };
     } catch (err) {
       errors += 1;
       if (errors >= ERROR_TICKS) return { status: 'error', id: opts.id, message: String(err.message).slice(0, 200) };

@@ -354,10 +354,10 @@ describe('sessions.jsonl', () => {
     assert.deepEqual(sessions(s), []);
   });
 
-  test('the default title is the first non-empty line, at most 200 characters', async () => {
+  test('the default title is the first non-empty line, at most 100 characters (1.15.0)', async () => {
     const s = setup({ origin: '' });
     await run(main, ['--cwd', s.repo, '--brief', `\n\n${'T'.repeat(300)}\nbody`], s.opts);
-    assert.equal(JSON.parse(sessions(s)[0]).title, 'T'.repeat(200));
+    assert.equal(JSON.parse(sessions(s)[0]).title, 'T'.repeat(100));
   });
 });
 

@@ -19,22 +19,31 @@ done
 WINPID="$(cat /proc/$$/winpid 2>/dev/null || echo $$)"
 QUEUE="$(node "$HUB" wait-begin --waiter-pid "$WINPID")" || { echo '{"status":"error","message":"wait-begin failed"}'; exit 1; }
 QUEUE="$(printf '%s' "$QUEUE" | tr -d '\r')"
+# The hub's track list (queue/<session>.json sits in the hub folder next to tracked.json).
+# On Windows node prints backslashes, which dirname does not split on: turn them into slashes first.
+QDIR="$(dirname "$(dirname "$(printf '%s' "$QUEUE" | tr '\\' '/')")")"
+TRACKED="$QDIR/tracked.json"
 START=$(date +%s)
 LAST_TAKE=$START
 CHECKED_EARLY=0
+HELD=-1
 trap 'node "$HUB" wait-end --waiter-pid "$WINPID" >/dev/null 2>&1' EXIT
 while :; do
   NOW=$(date +%s)
   # wc works the same on GNU, BSD/macOS and Git Bash (stat's flags differ between them).
   SIZE=$( (wc -c < "$QUEUE") 2>/dev/null | tr -d ' ' )
   [ -n "$SIZE" ] || SIZE=0
+  TSIZE=$( (wc -c < "$TRACKED") 2>/dev/null | tr -d ' ' )
   # A queue file holds "[]" (2 bytes) when empty: then node runs only once at ~15 s (notices "nothing tracked")
-  # and every 5 minutes (restarts a hub that died). Events in the file are taken at once.
+  # and every 5 minutes (restarts a hub that died). Events in the file are taken at once. A file that holds only news
+  # that needs nobody (wait-take prints nothing for it) is not asked about again until it or the track list changes
+  # (HELD: both sizes): a claim or a hand-over rewrites tracked.json and can change what is this session's to take.
   EARLY=0
   if [ $CHECKED_EARLY -eq 0 ] && [ $((NOW - START)) -ge 15 ]; then EARLY=1; CHECKED_EARLY=1; fi
   NAP=3
-  if [ "$SIZE" -gt 2 ] || [ $EARLY -eq 1 ] || [ $((NOW - LAST_TAKE)) -ge 300 ]; then
+  if { [ "$SIZE" -gt 2 ] && [ "$SIZE:$TSIZE" != "$HELD" ]; } || [ $EARLY -eq 1 ] || [ $((NOW - LAST_TAKE)) -ge 300 ]; then
     LAST_TAKE=$NOW
+    HELD=-1
     OUT="$(node "$HUB" wait-take --settle-sec "$SETTLE" --since "$START" 2>/dev/null)"
     case "$OUT" in
       *'"status":"events"'*|*'"status":"nothing-tracked"'*) printf '%s\n' "$OUT"; exit 0 ;;
@@ -44,7 +53,7 @@ while :; do
         [ -n "$NAP" ] || NAP=3
         [ "$NAP" -gt 60 ] && NAP=60
         LAST_TAKE=0 ;;  # take again right after the nap
-      '') ;;
+      '') HELD="$SIZE:$TSIZE" ;;
       *) LAST_TAKE=$((NOW - 270)) ;;  # a hub error (busy lock, ...): retry in ~30 s, never exit on it
     esac
   fi

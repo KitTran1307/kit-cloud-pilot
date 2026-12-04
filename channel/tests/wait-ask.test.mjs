@@ -6,7 +6,7 @@ import {
   ask, wait, listComments, parseArgs, parseAuthorList, askAuthorsFromEnv, buildAnswerPayload, signAnswer, questionSha256, run,
 } from '../cloud/channel.mjs';
 import {
-  T0, MIN, REPO, PR, ID, HEAD, QUESTION, KEYS, iso, comment, askC, fields, answerC, rawAnswerC, fakeGithub, waitOpts, clockDeps, capture,
+  T0, MIN, HOUR, REPO, PR, ID, ASK_ID, HEAD, QUESTION, KEYS, iso, comment, askC, fields, answerC, rawAnswerC, fakeGithub, waitOpts, clockDeps, capture,
 } from './helpers.mjs';
 
 test('ask posts one PR comment with the machine block and the WAITING FOR YOU line, and refuses a reused id', async () => {
@@ -278,4 +278,80 @@ test('run --help prints the usage and exits 0; no arguments exits 1; a question 
   const code = await run(['ask', '--repo', REPO, '--pr', '7', '--id', ID, '--text', '--help'], { out: cap.out, api: gh.api, now: () => T0 });
   assert.equal(code, 0);
   assert.equal(cap.json()[0].status, 'asked');
+});
+
+// ---- 1.15.0: an answer stays good for later commits built on the one it was given for ------------------------------------
+
+const LATER = 'b2'.repeat(20);
+const OTHER = 'c3'.repeat(20);
+const onTop = (base, head) => (base === HEAD && head === LATER ? 'ahead' : base === head ? 'identical' : 'diverged');
+
+test('wait accepts an answer given for an earlier commit the PR head is built on (compare "ahead"), and says which commit', async () => {
+  const gh = fakeGithub([askC(100, T0), answerC(101, T0 + MIN)], { headSha: LATER, ancestry: onTop });
+  const r = await wait(waitOpts(), KEYS.publicKey, clockDeps(gh, T0 + 3 * MIN));
+  assert.deepEqual(r, { status: 'answered', id: ID, authority: 'local-session', answer: 'yes, deploy', answered_head: HEAD });
+  assert.deepEqual(gh.state.compares, [[HEAD, LATER]]);
+  // An answer for the head itself needs no compare and carries no answered_head.
+  const same = fakeGithub([askC(100, T0), answerC(101, T0 + MIN)], { ancestry: onTop });
+  assert.deepEqual(await wait(waitOpts(), KEYS.publicKey, clockDeps(same, T0 + 3 * MIN)), { status: 'answered', id: ID, authority: 'local-session', answer: 'yes, deploy' });
+  assert.deepEqual(same.state.compares, []);
+});
+
+test('wait refuses an answer for a commit the head is not built on: a rebase or force-push ("diverged") or a reset ("behind")', async () => {
+  for (const status of ['diverged', 'behind']) {
+    const gh = fakeGithub([askC(100, T0), answerC(101, T0 + MIN)], { headSha: LATER, ancestry: () => status });
+    assert.equal((await wait(waitOpts({ timeoutMin: 3 }), KEYS.publicKey, clockDeps(gh, T0 + 3 * MIN))).status, 'timeout', status);
+  }
+});
+
+test('wait accepts nothing while the compare fails, without counting it as an error; it answers once GitHub can say', async () => {
+  let fail = true;
+  const gh = fakeGithub([askC(100, T0), answerC(101, T0 + MIN)], { headSha: LATER, ancestry: (b, h) => { if (fail) throw new Error('HTTP 502'); return onTop(b, h); } });
+  assert.equal((await wait(waitOpts({ timeoutMin: 5 }), KEYS.publicKey, clockDeps(gh, T0 + 3 * MIN))).status, 'timeout', 'never an error, never answered');
+  let clock = T0 + 3 * MIN;
+  let naps = 0;
+  const deps = { api: gh.api, now: () => clock, sleep: async (ms) => { clock += ms; naps += 1; if (naps === 4) fail = false; } };
+  const r = await wait(waitOpts({ timeoutMin: 30 }), KEYS.publicKey, deps);
+  assert.equal(r.status, 'answered');
+  assert.equal(r.answered_head, HEAD);
+});
+
+test('wait compares each answered commit once, newest answer first, and remembers the result between polls', async () => {
+  const gh = fakeGithub([
+    askC(100, T0),
+    answerC(101, T0 + MIN, { answer: 'older', headSha: OTHER }),
+    answerC(102, T0 + 2 * MIN, { answer: 'newer', headSha: HEAD }),
+    answerC(103, T0 + 3 * MIN, { answer: 'newest, other branch', headSha: OTHER }),
+  ], { headSha: LATER, ancestry: onTop });
+  const r = await wait(waitOpts(), KEYS.publicKey, clockDeps(gh, T0 + 4 * MIN));
+  assert.equal(r.answer, 'newer');
+  assert.deepEqual(gh.state.compares, [[OTHER, LATER], [HEAD, LATER]], 'one compare per distinct answered commit');
+  const none = fakeGithub([askC(100, T0), answerC(101, T0 + MIN, { headSha: OTHER })], { headSha: LATER, ancestry: onTop });
+  assert.equal((await wait(waitOpts({ timeoutMin: 5 }), KEYS.publicKey, clockDeps(none, T0 + 2 * MIN))).status, 'timeout');
+  assert.deepEqual(none.state.compares, [[OTHER, LATER]], 'a known "diverged" is not asked again on the next polls');
+});
+
+test('an answer for an earlier commit still meets every other check: agent config at the current head, PR, ask, question, expiry, key', async () => {
+  const later = (comments, over = {}) => fakeGithub(comments, { headSha: LATER, ancestry: onTop, ...over });
+  const cfg = later([askC(100, T0), answerC(101, T0 + MIN)], { files: ['src/a.ts', '.claude/settings.json'] });
+  assert.equal((await wait(waitOpts(), KEYS.publicKey, clockDeps(cfg, T0 + 3 * MIN))).status, 'refused_agent_config', 'the later commit added agent config');
+  const wrong = [
+    ['another PR', { pr: PR + 1 }],
+    ['another repository', { repo: 'acme/other' }],
+    ['another question id', { id: 'other-q' }],
+    ['another ask comment', { askCommentId: ASK_ID + 50 }],
+    ['another question text', { questionSha256: questionSha256('Drop the table?') }],
+  ];
+  for (const [why, rest] of wrong) {
+    const gh = later([askC(100, T0), answerC(101, T0 + MIN, rest)]);
+    assert.equal((await wait(waitOpts({ timeoutMin: 3 }), KEYS.publicKey, clockDeps(gh, T0 + 3 * MIN))).status, 'timeout', why);
+  }
+  const expired = later([askC(100, T0), answerC(101, T0 + MIN, { validHours: 1 })]);
+  assert.equal((await wait(waitOpts({ timeoutMin: 3 }), KEYS.publicKey, clockDeps(expired, T0 + 2 * HOUR))).status, 'timeout', 'expired');
+  const stranger = later([askC(100, T0), answerC(101, T0 + MIN, { key: crypto.generateKeyPairSync('ed25519').privateKey })]);
+  assert.equal((await wait(waitOpts({ timeoutMin: 3 }), KEYS.publicKey, clockDeps(stranger, T0 + 3 * MIN))).status, 'timeout', 'another key');
+  const edited = later([askC(100, T0, ID, QUESTION, { updatedMs: T0 + MIN }), answerC(101, T0 + 2 * MIN)]);
+  assert.equal((await wait(waitOpts({ timeoutMin: 3 }), KEYS.publicKey, clockDeps(edited, T0 + 3 * MIN))).status, 'error', 'edited ask');
+  const fork = later([askC(100, T0), answerC(101, T0 + MIN)], { headRepo: 'mallory/app' });
+  assert.equal((await wait(waitOpts({ timeoutMin: 3 }), KEYS.publicKey, clockDeps(fork, T0 + 3 * MIN))).status, 'error', 'fork');
 });

@@ -45,16 +45,19 @@ below the marker is for people only and is never parsed. The payload (version 3)
 | `repo`, `pr`, `id` | The repository, PR number and question id the answer is for. |
 | `ask_comment_id` | The id of the ask comment, so a re-posted question with the same id is not answered by an old reply. |
 | `question_sha256` | sha256 of the question text, so the answer is for exactly that text. |
-| `head_sha` | The PR head commit when you answered. A new commit on the PR means answer again. |
+| `head_sha` | The PR head commit when you answered. The answer stays good for later commits built on that one; a rebase or force-push of the PR branch means answer again. |
 | `answer` | Up to 4000 characters. |
 | `authority` | Always `local-session`. |
 | `issued_at`, `expires_at` | At most 7 days apart (default 24 hours). |
 
 The cloud side accepts an answer only when all of these hold: the signature verifies with the pinned key; every field above
-matches this repo, PR, id, ask comment, question hash and the current PR head; the answer comment is newer than the ask comment;
-it is not expired; it was not issued more than 5 minutes in the future or before the ask (clock skew); the ask is unedited and was
-written by an allowed author; and the payload has no `owner_quote` field. The first valid answer wins. Anything that fails is
-skipped silently.
+matches this repo, PR, id, ask comment and question hash; `head_sha` is the current PR head, or a commit the current head is built
+on (GitHub's compare `head_sha...current` says `ahead` or `identical`; `diverged` or `behind`, which a rebase or force-push
+gives, does not count); the answer comment is newer than the ask comment; it is not expired; it was not issued more than 5 minutes
+in the future or before the ask (clock skew); the ask is unedited and was written by an allowed author; and the payload has no
+`owner_quote` field. An answer for the current head wins; otherwise the newest answer for a commit the head is built on, and
+`wait` adds `answered_head` (that commit) to its result. A compare GitHub cannot answer accepts nothing on that poll and is not
+an error. The agent-config check (below) always runs at the current head first. Anything that fails is skipped silently.
 
 `wait` ends with one JSON line and an exit code: `answered` (0), `timeout` (3), `error` (2, after three failed polls in a row, a
 missing or mismatching key pin, or a PR from a fork), `refused_agent_config` (4).
@@ -63,8 +66,10 @@ missing or mismatching key pin, or a PR from a fork), `refused_agent_config` (4)
 
 **What a valid signature proves.** Someone who holds your private key produced this exact answer, for this repository, PR,
 question text and PR head, within its validity window. A stranger who comments on the PR, a prompt injected through a comment,
-an old answer replayed on another question, another PR or a later commit, and a question edited after it was asked, are all
-rejected.
+an old answer replayed on another question, another PR or a rewritten branch (rebase or force-push), and a question edited after
+it was asked, are all rejected. Commits pushed on top of the answered one keep the answer valid (1.15.0): the session goes on
+working while it waits, so you answered the question, not every line of the code that follows; the agent-config refusal is
+still judged at the current head.
 
 **What it does not prove.**
 
@@ -98,7 +103,8 @@ rejected.
   led to sign: `answer` runs from your own copy of this tool, so a PR cannot disable the check there. The copy of `wait` inside
   the repository is only as good as the session that runs it (see above).
 - *Head pinned while answering.* `answer` reads the PR head first, checks that exact commit, and reads the head again right
-  before signing. If it moved, it refuses ("PR changed while answering; run again").
+  before signing. If it moved, it refuses ("PR changed while answering; run again"). The signed answer then stays good for
+  later commits built on that head, but not after a rebase or force-push; agent config is still checked at the current head.
 - *Same-repository PRs only.* `ask`, `wait` and `answer` refuse a PR whose head repository is missing or differs (ignoring case)
   from the base repository, which is a fork PR.
 - *PR-author-only asks.* `wait` and `answer` only look at asks written by the PR author (override with `--ask-authors` or

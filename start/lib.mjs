@@ -191,12 +191,30 @@ export function checkBranch(branch) {
 
 const cut = (s, n) => Array.from(s).slice(0, n).join('');
 
-// The first line that has a letter or digit in it (a leading "---" or a code fence is not a title), without markdown
-// heading marks, at most 200 characters.
+export const DEFAULT_TITLE_MAX = 100;
+const HEADING_LINES = 30; // a heading this far down still names the brief
+const SENTENCE_END = /\. | \u2014 |; /g;
+const SHORTEST_CUT = 12; // a cut that leaves fewer characters says too little ("Repo X (Y).")
+const hasWord = (t) => /[\p{L}\p{N}]/u.test(t);
+
+// The title of a brief given no --title. 2026-12-04: 39 of 173 sessions were titled with a long instruction line
+// ("Repo X (Y). Branch: claude/z — create it from main, push it ..."). So: the first markdown heading (# ...) within
+// the first 30 lines, outside code fences; else the first line with a letter or digit in it (a leading "---" or a code
+// fence is not a title), heading marks removed, cut at the first sentence end (". ", " — ", "; ") that leaves at least
+// 12 characters. At most 100 characters, never splitting a character.
 export function defaultTitle(brief) {
-  for (const line of String(brief).split(/\r?\n/)) {
+  const lines = String(brief).split(/\r?\n/);
+  let fenced = false;
+  for (const line of lines.slice(0, HEADING_LINES)) {
+    if (/^\s*(```|~~~)/.test(line)) { fenced = !fenced; continue; }
+    const m = fenced ? null : /^\s{0,3}#{1,6}\s+(.*?)(?:\s+#+)?\s*$/.exec(line);
+    if (m && hasWord(m[1])) return cut(m[1].trim(), DEFAULT_TITLE_MAX);
+  }
+  for (const line of lines) {
     const t = line.replace(/^\s*#+\s*/, '').trim();
-    if (/[\p{L}\p{N}]/u.test(t)) return cut(t, TITLE_MAX);
+    if (!hasWord(t)) continue;
+    const end = [...t.matchAll(SENTENCE_END)].find((x) => x.index >= SHORTEST_CUT);
+    return cut(end ? t.slice(0, end.index) : t, DEFAULT_TITLE_MAX);
   }
   return '';
 }

@@ -66,12 +66,15 @@ export const verified = (comments, nowMs, publicKey) => findVerifiedAnswer(comme
 // A fake GitHub API over a comment list: reads comments, the PR (author, head sha, head and base repository, default branch)
 // and the files the head changes against the default branch (the compare endpoint, `files`); POSTs add a comment.
 // `headRepo` is the PR's head repository (null: unknown, like a deleted fork); `baseRef` the PR's own base branch.
+// `ancestry(base, head)` answers a compare of two commit shas with GitHub's status ("ahead", "identical", "behind",
+// "diverged") or throws; by default it throws (GitHub cannot say). Each such compare is listed in state.compares.
 export function fakeGithub(initial, {
   prAuthor = AUTHOR, files = [], filesError = false, headSha = HEAD, headRepo = REPO, defaultBranch = 'main', baseRef = 'main',
+  ancestry = () => { throw new Error('compare unavailable'); },
 } = {}) {
   const comments = [...initial];
   const posts = [];
-  const state = { headSha, files, headRepo, defaultBranch, baseRef, calls: [] };
+  const state = { headSha, files, headRepo, defaultBranch, baseRef, calls: [], ancestry, compares: [] };
   const api = async (p, body) => {
     state.calls.push(p);
     if (body) {
@@ -94,6 +97,11 @@ export function fakeGithub(initial, {
       };
     }
     // Like GitHub: compare lists at most 300 files, on page 1 only; the PR's own list pages up to 3000.
+    const pair = /^repos\/[^/]+\/[^/]+\/compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})\?per_page=1$/.exec(p);
+    if (p.startsWith(`repos/${REPO}/compare/`) && pair) {
+      state.compares.push([pair[1], pair[2]]);
+      return { status: state.ancestry(pair[1], pair[2]) };
+    }
     if (p.startsWith(`repos/${REPO}/compare/`)) {
       if (filesError) throw new Error('files unavailable');
       const page = Number(/&page=(\d+)/.exec(p)[1]);

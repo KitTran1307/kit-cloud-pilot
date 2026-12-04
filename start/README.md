@@ -67,7 +67,7 @@ node start/index.mjs [--cwd <repo>] (--brief-file <file> | --brief "<text>") [op
 | `--brief-file <file>` | The task, read from a UTF-8 file (a leading byte-order mark is dropped). Preferred: nothing to quote. |
 | `--brief "<text>"` | The task on the command line. Exactly one of `--brief` and `--brief-file` is required. |
 | `--branch claude/<slug>` | The branch the session works on. Default: taken from the brief, see below. |
-| `--title "<text>"` | Title shown by the hub. Default: the first line of the brief that has a letter or digit in it, at most 200 characters. |
+| `--title "<text>"` | Title shown by the hub (at most 200 characters). Default: the brief's first markdown heading (`# ...`) within its first 30 lines, outside code fences; else its first line that has a letter or digit in it, cut at the first sentence end (`. `, ` — `, `; `) that leaves at least 12 characters; at most 100 characters. |
 | `--timeout <sec>` | How long to wait for the session link. Default 90, at most 3600. Setting up Python on first use is not counted. |
 | `--permission-mode <m>` | The session's permission mode (default `CLOUD_PILOT_PERMISSION_MODE`, else claude's own default). |
 | `--model <m>` | The session's lead model: an alias (`sonnet`, `haiku`) or a full name (default `CLOUD_PILOT_MODEL`, else the account default). |
@@ -175,7 +175,7 @@ Every start appends one line to `<data dir>/sessions.jsonl`:
 {"time":"2025-01-31T09:30:00.000Z","account":"default","repo":"acme/widgets","branch":"claude/pricing-table","title":"Add a pricing table","session_id":"session_...","url":"https://claude.ai/code/session_..."}
 ```
 
-The brief text is never logged (the title is its first line, so keep the first line free of secrets too). Failed starts
+The brief text is never logged (the title is its first heading or first line, so keep those free of secrets too). Failed starts
 log nothing.
 
 ## How it works

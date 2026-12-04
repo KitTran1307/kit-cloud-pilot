@@ -28,7 +28,8 @@
   invisible characters removed; a comment by someone other than the PR's author is never urgent and its text is not
   passed on.
 - **What a signature proves:** that the answer came from the holder of your key, for that exact question, PR and
-  commit, and it stops third parties (strangers, replays, edited questions, fork PRs). It cannot stop the cloud session
+  commit (and later commits built on that one; a rebase or force-push needs a new answer, and agent config is still
+  checked at the current head), and it stops third parties (strangers, replays, edited questions, fork PRs). It cannot stop the cloud session
   itself: the session runs your repo's code in its own VM and can skip or fake the check, the key or the pin in its own
   working copy, or open its PR against a base that already carries the change. `channel answer` runs on your machine and
   refuses PRs that change agent or automation config (judged against the default branch), but that only narrows what you

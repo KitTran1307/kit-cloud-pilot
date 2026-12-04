@@ -1,7 +1,7 @@
 // Regression tests for edge cases found in review; the #numbers only group related cases.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, mkdirSync, readFileSync } from 'node:fs';
+import { writeFileSync, mkdtempSync, rmSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -198,6 +198,14 @@ test('#10 a hub pid file without a fresh heartbeat does not count as a running h
   writeJson(p.pid, { pid: process.pid, startedMs: T0, heartbeatMs: T0 });
   assert.ok(hubAlive(p, { nowMs: T0 + HEARTBEAT_MS }));
   assert.equal(hubAlive(p, { nowMs: T0 + 10 * HEARTBEAT_MS }), null);
+  done();
+});
+
+test('#10b a hub pid file zero-filled by a machine freeze counts as no hub instead of breaking every command', () => {
+  // KIT 2026-12-04: a freeze left hub.pid as 189 NUL bytes; every cloud-pilot command threw "damaged and has no usable .bak".
+  const { p, done } = tmpHub();
+  writeFileSync(p.pid, Buffer.alloc(189));
+  assert.equal(hubAlive(p, { nowMs: T0 }), null);
   done();
 });
 

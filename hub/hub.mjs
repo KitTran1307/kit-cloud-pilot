@@ -22,7 +22,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { paths, readJson, writeJson, listJson, remove, log, withLock, isAlive } from './lib/store.mjs';
 import { makeApi, makeTokenFor } from './lib/gh.mjs';
 import { snapshot } from './lib/poll.mjs';
-import { trackEvents, trackTitle, askReminder, ASK_KINDS } from './lib/events.mjs';
+import { trackEvents, trackTitle, askReminder, isInfoEvent, ASK_KINDS } from './lib/events.mjs';
 import { route, watchersOf } from './lib/route.mjs';
 import { sessionOfPid } from './lib/sessions.mjs';
 import { toast } from './lib/notify.mjs';
@@ -212,7 +212,7 @@ export const HUB_STALE_MS = 10 * HEARTBEAT_MS;
 // The hub counts as running only while its pid lives AND it wrote a heartbeat lately: a pid left by a crash or a
 // reboot may now belong to another process.
 export function hubAlive(p, { nowMs = Date.now(), aliveFn = isAlive } = {}) {
-  const rec = readJson(p.pid, null);
+  const rec = readJson(p.pid, null, { cache: true });
   if (!rec || !aliveFn(rec.pid)) return null;
   return nowMs - (rec.heartbeatMs ?? rec.startedMs ?? 0) < HUB_STALE_MS ? rec : null;
 }
@@ -237,13 +237,16 @@ function queueFile(p, sessionId) {
 
 const QUEUE_MAX = 500;
 
-// Call inside withLock. Past QUEUE_MAX the oldest non-urgent events go; urgent ones (questions, merges) never do.
+// Call inside withLock. Past QUEUE_MAX the oldest news that needs nobody (isInfoEvent) goes first, then the oldest
+// non-urgent events; urgent ones (questions, merges) never do.
 export function enqueue(p, sessionId, events) {
   if (!events.length) return;
   const file = queueFile(p, sessionId);
-  const q = [...readJson(file, [], { cache: true }), ...events];
-  let extra = q.length - QUEUE_MAX;
-  const kept = extra > 0 ? q.filter((e) => (extra > 0 && !e.urgent ? (extra -= 1, false) : true)) : q;
+  let kept = [...readJson(file, [], { cache: true }), ...events];
+  for (const drop of [isInfoEvent, (e) => !e.urgent]) {
+    let extra = kept.length - QUEUE_MAX;
+    if (extra > 0) kept = kept.filter((e) => (extra > 0 && drop(e) ? (extra -= 1, false) : true));
+  }
   writeJson(file, kept);
 }
 
@@ -259,15 +262,24 @@ export function moveQueue(p, fromSession, toSession, nowMs) {
   return old.length;
 }
 
-// One check of the caller's queue: { events } to report now, { settleMs } still settling, or null (empty).
+// When a batch of queued events is due: null (nothing that needs anyone: empty, or only news that needs nobody, which
+// stays queued), { settleMs } (still settling: the non-urgent events wait to be batched), or { due: true }. Only the
+// events that need someone count for settling; once one is due, the news that needs nobody goes along with it.
+function due(events, nowMs, settleMs) {
+  const wake = events.filter((e) => !isInfoEvent(e));
+  if (!wake.length) return null;
+  const left = settleMs - (nowMs - Math.min(...wake.map((e) => e.at ?? nowMs)));
+  return !wake.some((e) => e.urgent) && left > 0 ? { settleMs: left } : { due: true };
+}
+
+// One check of the caller's queue: { events } to report now, { settleMs } still settling, or null (empty, or only news
+// that needs nobody: it stays queued until something that does arrives).
 export function peekQueue(p, sessionId, { nowMs = Date.now(), settleMs = 60_000 } = {}) {
   return withLock(p, () => {
     const file = queueFile(p, sessionId);
     const q = readJson(file, [], { cache: true });
-    if (!q.length) return null;
-    const oldest = Math.min(...q.map((e) => e.at ?? nowMs));
-    const left = settleMs - (nowMs - oldest);
-    if (!q.some((e) => e.urgent) && left > 0) return { settleMs: left };
+    const d = due(q, nowMs, settleMs);
+    if (!d?.due) return d;
     writeJson(file, []);
     return { events: q };
   });
@@ -287,10 +299,8 @@ export function takeOwn(p, sessionId, { nowMs = Date.now(), settleMs = 60_000 } 
     // Handed over from a session that ended: nobody else will read it, so this session hears it, watch-found or not.
     const kept = (e) => found.has(e.trackId) && !ASK_KINDS.has(e.kind) && !e.handed_over;
     const own = q.filter((e) => !kept(e));
-    if (!own.length) return null;
-    const oldest = Math.min(...own.map((e) => e.at ?? nowMs));
-    const left = settleMs - (nowMs - oldest);
-    if (!own.some((e) => e.urgent) && left > 0) return { settleMs: left };
+    const d = due(own, nowMs, settleMs);
+    if (!d?.due) return d;
     writeJson(file, q.filter(kept));
     return { events: own };
   });
@@ -430,7 +440,8 @@ export function writeState(p, extra = {}, nowMs = Date.now(), aliveFn = isAlive)
   // Who still listens, and what waits unread per owner: a band can warn a session that owns live tracks but whose
   // waiter died (killed for memory, closed). Its queue is kept until a new waiter takes it.
   const owners = [...new Set(rows.filter((r) => r.active && r.ownerSessionId).map((r) => r.ownerSessionId))];
-  const queued = Object.fromEntries(owners.map((sid) => [sid, readJson(queueFile(p, sid), [], { cache: true }).length]).filter(([, n]) => n > 0));
+  // News that needs nobody (isInfoEvent) waits on purpose: it is not counted as unread.
+  const queued = Object.fromEntries(owners.map((sid) => [sid, readJson(queueFile(p, sid), [], { cache: true }).filter((e) => !isInfoEvent(e)).length]).filter(([, n]) => n > 0));
   const waiting = [...new Set(liveWaiters(p, aliveFn).map((w) => w.sessionId))];
   const accounts = setAsideAccounts(p);
   writeJson(p.state, { updatedMs: nowMs, rows, waiting, queued, ...(Object.keys(accounts).length ? { accounts } : {}), ...extra });
@@ -444,14 +455,15 @@ export const TOAST_EVERY_MS = 3600_000; // at most one toast per track per hour 
 export const DEAF_MS = 15 * 60_000;
 
 // Call inside withLock: whether the owner of a track has left an urgent event in its queue for DEAF_MS. Events of
-// branches a watch found by itself are left there on purpose (for hub-wait) and do not count, questions excepted.
+// branches a watch found by itself are left there on purpose (for hub-wait) and do not count, questions excepted; nor
+// does news that needs nobody (isInfoEvent), which waits on purpose for the next event that does.
 export function ownerDeaf(p, t, nowMs = Date.now()) {
   const sid = t.owner?.sessionId;
   if (!sid) return false;
   const q = readJson(queueFile(p, sid), [], { cache: true });
   if (!q.length) return false;
   const found = new Set(readJson(p.tracked, [], { cache: true }).filter((x) => x.discoveredBy && !x.claimed).map((x) => x.id));
-  const ats = q.filter((e) => e.urgent && (ASK_KINDS.has(e.kind) || e.handed_over || !found.has(e.trackId))).map((e) => e.at).filter(Number.isFinite);
+  const ats = q.filter((e) => e.urgent && !isInfoEvent(e) && (ASK_KINDS.has(e.kind) || e.handed_over || !found.has(e.trackId))).map((e) => e.at).filter(Number.isFinite);
   return ats.length > 0 && nowMs - Math.min(...ats) >= DEAF_MS;
 }
 export const PARK_REPO_AFTER_MS = 12 * 3600_000; // a repo track with nobody alive this long stops (no endless polling)
@@ -463,16 +475,18 @@ function deliver(p, t, events, waiters, { nowMs, aliveFn, notify, alert, env, se
   const handed = Boolean(dest.newOwner) && handOver(p, t, dest.newOwner, nowMs);
   enqueue(p, dest.to, events.map((e) => ({ ...e, at: nowMs, account: t.owner?.account, ...(handed ? { handed_over: true } : {}) })));
   log(p, `events ${t.id} -> ${dest.to}: ${events.map((e) => e.kind).join(',')}`);
-  // Phone / command alerts (opt-in, see alerts.mjs): started now, never waited for, never fail the delivery.
-  try { alert(events, { env, log: (line) => log(p, line) }); } catch (err) { log(p, `alert failed: ${String(err?.message ?? err).slice(0, 200)}`); }
+  // Phone / command alerts (opt-in, see alerts.mjs): started now, never waited for, never fail the delivery. News that
+  // needs nobody (isInfoEvent) alerts no one.
+  const wake = events.filter((e) => !isInfoEvent(e));
+  try { if (wake.length) alert(wake, { env, log: (line) => log(p, line) }); } catch (err) { log(p, `alert failed: ${String(err?.message ?? err).slice(0, 200)}`); }
   // A question is never held back by the hourly limit: one toast for a conflict must not hide the question after it.
   const ask = events.find((e) => ASK_KINDS.has(e.kind));
   if (dest.orphaned) {
     t.orphanedSinceMs ??= nowMs;
-    const urgent = events.some((e) => e.urgent);
+    const urgent = wake.some((e) => e.urgent);
     if (urgent && t.notify !== false && (ask || nowMs - (t.lastToastMs ?? 0) >= TOAST_EVERY_MS)) {
       t.lastToastMs = nowMs;
-      const first = ask ?? events.find((e) => e.urgent) ?? events[0];
+      const first = ask ?? wake.find((e) => e.urgent) ?? wake[0];
       const why = deaf ? 'its local session is not reading cloud news' : 'its local session has ended';
       notify('cloud-pilot', `${t.repo} ${t.branch || ''}: ${toastWhat(first)}${events.length > 1 ? ` (+${events.length - 1})` : ''} - ${why}; open Claude to handle it`);
     }
@@ -600,11 +614,15 @@ export function pollOnce(p, {
           // per commit). Started in the background; the event says whether a notice was dispatched.
           if (t.kind === 'branch') {
             for (const e of r.events) {
-              if (e.kind !== 'ci-failed' && e.kind !== 'conflict') continue;
+              // A follow-up (events.mjs autofixFollowUp) already carries its autofix: it goes to the person, not back.
+              if ((e.kind !== 'ci-failed' && e.kind !== 'conflict') || e.autofix) continue;
               try { e.autofix = autofix(t, e, now.prs?.[t.branch], { env, nowMs, log: (line) => log(p, line), tracked: list }); } catch (err) {
                 log(p, `autofix ${t.id} failed: ${String(err?.message ?? err).slice(0, 200)}`);
                 e.autofix = { sent: false, reason: 'autofix failed (see hub.log)' };
               }
+              // Sent: watched, so a state that still holds AUTOFIX_GRACE_MS later is told after all.
+              const head = now.prs?.[t.branch]?.headSha;
+              if (e.autofix?.sent === true && head) t.memo = { ...t.memo, autofixWatch: { ...(t.memo?.autofixWatch ?? {}), [e.kind]: { head, ms: nowMs } } };
             }
           }
           try { deliver(p, t, r.events, waiters, ctx); } catch (err) { log(p, `deliver ${t.id} failed: ${err.message}`); }
@@ -796,12 +814,12 @@ function prune(p, nowMs = Date.now(), aliveFn = isAlive) {
     const list = readJson(p.tracked, []);
     const kept = list.filter((t) => t.active || nowMs - (t.endedMs ?? t.createdMs) < KEEP_FINISHED_MS);
     if (kept.length !== list.length) writeJson(p.tracked, kept, { backup: true });
-    // Drained queues of sessions that own nothing and wait nowhere are deleted.
+    // Drained queues of sessions that own nothing and wait nowhere are deleted (news that needs nobody left in one too).
     const owners = new Set(kept.filter((t) => t.active).map((t) => t.owner?.sessionId));
     const waiting = new Set(liveWaiters(p, aliveFn).map((w) => w.sessionId.replace(/[^\w.-]/g, '_')));
     for (const f of listJson(p.queues)) {
       const sid = f.split(/[\\/]/).pop().replace(/\.json$/, '');
-      if (!owners.has(sid) && !waiting.has(sid) && !readJson(f, [], { cache: true }).length) remove(f);
+      if (!owners.has(sid) && !waiting.has(sid) && !readJson(f, [], { cache: true }).some((e) => !isInfoEvent(e))) remove(f);
     }
     // A brief copy (start keeps one for a local takeover) goes with its track; one no track names, after an hour.
     const named = new Set(kept.map((t) => t.briefFile).filter(Boolean).map((f) => f.split(/[\\/]/).pop()));
@@ -826,7 +844,7 @@ async function cmdDaemon(p) {
   heartbeat(p, startedMs);
   // Two starts at once both wrote the pid file: the last writer wins, the other leaves before doing anything.
   sleep(200 + Math.floor(Math.random() * 300));
-  if (readJson(p.pid, null)?.pid !== process.pid) return;
+  if (readJson(p.pid, null, { cache: true })?.pid !== process.pid) return;
   log(p, `hub started pid ${process.pid}`);
   let publicKey = null;
   try { publicKey = loadPublicKey(); } catch { /* no key: every ask counts as pending */ }
@@ -839,7 +857,7 @@ async function cmdDaemon(p) {
   try {
     for (;;) {
       try {
-        const mine = readJson(p.pid, null);
+        const mine = readJson(p.pid, null, { cache: true });
         if (!mine || mine.pid !== process.pid) { log(p, 'pid file taken over: exiting'); return; }
         const stop = readJson(`${p.dir}/stop`, null);
         if (stop) {
@@ -877,7 +895,7 @@ async function cmdDaemon(p) {
     }
   } finally {
     try {
-      if (readJson(p.pid, null)?.pid === process.pid) remove(p.pid);
+      if (readJson(p.pid, null, { cache: true })?.pid === process.pid) remove(p.pid);
     } catch { /* leaving anyway */ }
   }
 }

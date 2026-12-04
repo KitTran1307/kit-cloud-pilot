@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { paths } from '../lib/store.mjs';
+import { paths, readJson } from '../lib/store.mjs';
 import { addTrack, pollOnce, takeReady } from '../hub.mjs';
 
 for (const k of Object.keys(process.env)) if (/^(KIT_HUB|CLOUD_PILOT)_/.test(k)) delete process.env[k];
@@ -78,7 +78,9 @@ test('branch track, failing CI: autofix called once per head, result rides on th
   assert.equal(pr.sessionId, SESSION);
   assert.equal(typeof opts.log, 'function');
   assert.ok(opts.env);
-  const q = drain(p, NOW + 20 * MIN);
+  // 1.15.0: a failure the hub sent back to the cloud session needs nobody here: it waits in the queue.
+  assert.equal(drain(p, NOW + 20 * MIN), null);
+  const q = readJson(`${p.queues}/S1.json`, []);
   const ev = kinds(q, 'ci-failed');
   assert.equal(ev.length, 1);
   assert.equal(ev[0].autofix.sent, true);
@@ -95,7 +97,8 @@ test('branch track, conflict: one event with autofix across two polls; clean giv
   run(p, api, NOW, { autofix, alert() {} });
   run(p, api, NOW + 5 * MIN, { autofix, alert() {} });
   assert.deepEqual(calls, ['conflict']);
-  const c = kinds(drain(p, NOW + 20 * MIN), 'conflict');
+  assert.equal(drain(p, NOW + 20 * MIN), null, '1.15.0: a conflict sent back to the cloud session waits in the queue');
+  const c = kinds(readJson(`${p.queues}/S1.json`, []), 'conflict');
   assert.equal(c.length, 1);
   assert.deepEqual(c[0].autofix, { sent: true, reason: 'fake' });
   done();
@@ -106,7 +109,7 @@ test('branch track, conflict: one event with autofix across two polls; clean giv
   const clean = conflictApi('clean');
   run(h.p, clean, NOW, { autofix: (t, e) => { calls2.push(e.kind); return { sent: true }; }, alert() {} });
   assert.equal(calls2.includes('conflict'), false);
-  assert.equal(kinds(drain(h.p, NOW + 20 * MIN), 'conflict').length, 0);
+  assert.equal(kinds(drain(h.p, NOW + 20 * MIN) ?? [], 'conflict').length, 0);
   h.done();
 });
 
@@ -191,6 +194,82 @@ test('real startAutofix through pollOnce: off, and no session link', () => {
     assert.equal(ev.length, 1);
     assert.equal(ev[0].autofix.sent, false);
     assert.match(ev[0].autofix.reason, /no session link/);
+    done();
+  }
+});
+
+test('1.15.0: a conflict the hub sent back to the cloud session toasts and alerts nobody, even with its owner gone; one it could not send does', () => {
+  for (const sent of [true, false]) {
+    const { p, done } = tmpHub();
+    addTrack(p, { kind: 'branch', repo: REPO, branch: 'claude/hud', url: SESSION_URL }, OWNER, T0);
+    const toasts = [];
+    const alerts = [];
+    run(p, conflictApi('dirty'), NOW, { aliveFn: () => false, notify: (a, b) => toasts.push(b), alert: (events) => alerts.push(...events.map((e) => e.kind)), autofix: () => ({ sent, reason: 'fake' }) });
+    assert.equal(toasts.length, sent ? 0 : 1, `sent=${sent}`);
+    assert.deepEqual(alerts, sent ? [] : ['conflict'], `sent=${sent}`);
+    done();
+  }
+});
+
+// ---- review 2026-12-04: a sent-back conflict or failed CI that is still there 30 min later is told after all ------------
+
+// A PR whose head, merge state and CI the test moves.
+function movingApi(state) {
+  return fakeApi({
+    [`repos/${REPO}/pulls?`]: () => [rawPr(7, 'claude/hud', { head: { ref: 'claude/hud', sha: state.head, repo: { full_name: REPO } } })],
+    [`repos/${REPO}/pulls/7`]: () => ({ mergeable_state: state.merge }),
+    [`repos/${REPO}/issues/7/comments`]: [],
+    [`repos/${REPO}/commits/`]: () => ({ check_runs: [{ name: 'build', status: 'completed', conclusion: state.ci }], statuses: [] }),
+  });
+}
+const queued = (p) => readJson(`${p.queues}/S1.json`, []);
+const sentBack = () => ({ sent: true, reason: 'fake' });
+
+test('a sent-back conflict or failed CI still the same on the same head 30 min later: one urgent event that wakes, never twice', () => {
+  for (const [kind, state] of [['conflict', { head: 'abc7000000000', merge: 'dirty', ci: 'success' }], ['ci-failed', { head: 'abc7000000000', merge: 'clean', ci: 'failure' }]]) {
+    const { p, done } = tmpHub();
+    addTrack(p, { kind: 'branch', repo: REPO, branch: 'claude/hud', url: SESSION_URL }, OWNER, T0);
+    let calls = 0;
+    const api = movingApi(state);
+    const at = (ms) => run(p, api, ms, { autofix: () => { calls += 1; return sentBack(); }, alert() {} });
+    at(NOW);
+    assert.equal(drain(p, NOW + MIN), null, `${kind}: sent back, nothing to wake for yet`);
+    at(NOW + 29 * MIN);
+    assert.equal(drain(p, NOW + 29 * MIN), null, `${kind}: not before 30 min`);
+    at(NOW + 31 * MIN);
+    const got = drain(p, NOW + 31 * MIN);
+    const follow = got.filter((e) => e.kind === kind);
+    assert.equal(follow.length, 2, `${kind}: the first (sent back) rides along with the follow-up`);
+    assert.deepEqual(follow[1].autofix, { sent: false, reason: 'still the same 30 min after the notice' });
+    assert.equal(follow[1].urgent, true);
+    assert.equal(follow[1].head, 'abc700000');
+    assert.equal(calls, 1, `${kind}: the follow-up is not sent back to the cloud session again`);
+    at(NOW + 70 * MIN);
+    at(NOW + 120 * MIN);
+    assert.equal((drain(p, NOW + 121 * MIN) ?? []).filter((e) => e.kind === kind).length, 0, `${kind}: never twice for the same head`);
+    done();
+  }
+});
+
+test('a sent-back conflict or failed CI fixed, or a new head pushed, within 30 min: no follow-up', () => {
+  const cases = [
+    ['conflict fixed', 'conflict', { head: 'abc7000000000', merge: 'dirty', ci: 'success' }, (s) => { s.merge = 'clean'; }],
+    ['conflict, new head', 'conflict', { head: 'abc7000000000', merge: 'dirty', ci: 'success' }, (s) => { s.head = 'def8000000000'; s.merge = 'clean'; }],
+    ['CI fixed', 'ci-failed', { head: 'abc7000000000', merge: 'clean', ci: 'failure' }, (s) => { s.ci = 'success'; }],
+    ['CI, new head', 'ci-failed', { head: 'abc7000000000', merge: 'clean', ci: 'failure' }, (s) => { s.head = 'def8000000000'; s.ci = 'success'; }],
+  ];
+  for (const [why, kind, state, change] of cases) {
+    const { p, done } = tmpHub();
+    addTrack(p, { kind: 'branch', repo: REPO, branch: 'claude/hud', url: SESSION_URL }, OWNER, T0);
+    const api = movingApi(state);
+    const at = (ms) => run(p, api, ms, { autofix: sentBack, alert() {} });
+    at(NOW);
+    change(state);
+    at(NOW + 10 * MIN);
+    at(NOW + 31 * MIN);
+    at(NOW + 61 * MIN);
+    const all = [...queued(p), ...(drain(p, NOW + 62 * MIN) ?? [])];
+    assert.ok(!all.some((e) => e.kind === kind && e.autofix?.sent === false), `${why}: ${JSON.stringify(all.map((e) => [e.kind, e.autofix]))}`);
     done();
   }
 });

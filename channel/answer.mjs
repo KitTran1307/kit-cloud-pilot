@@ -8,8 +8,8 @@
 // not the person's own consent): do not answer those, tell the person to reply in the cloud session's chat instead.
 // The ask is re-read from GitHub: it must be by an allowed author (default: the PR author, or --ask-authors / env
 // CLOUD_PILOT_ASK_AUTHORS), unedited, and its text must hash to --question-sha256 (what the hub printed, so you answer
-// exactly what you read). The answer is bound to the PR head sha read now (head_sha): if the PR gets a new commit, answer
-// again. A PR that touches agent or automation config (.claude, .agents, .codex, .githooks, .github, .husky, .vscode,
+// exactly what you read). The answer is bound to the PR head sha read now (head_sha): it stays good for later commits
+// built on that one; after a rebase or force-push of the PR branch, answer again. A PR that touches agent or automation config (.claude, .agents, .codex, .githooks, .github, .husky, .vscode,
 // .devcontainer, .cursor, CLAUDE.md, AGENTS.md, CLAUDE.local.md, GEMINI.md, .mcp.json) is refused, judged by the files the
 // PR head changes relative to the repository's default branch; so is a PR from a fork, and a PR whose head moved while
 // answering. This narrows what can be signed; it cannot stop a cloud session from skipping the check in its own copy of the
@@ -26,6 +26,7 @@ import {
 } from './cloud/channel.mjs';
 import { loadLocalPrivateKey, localPublicKeyPem } from './keys.mjs';
 import { resolveExe, safeCwd } from '../hub/lib/exe.mjs';
+import { displayQuestion } from '../hub/lib/asks.mjs';
 import { nudge as defaultNudge } from './nudge.mjs';
 
 const FLAGS = ['repo', 'pr', 'id', 'answer', 'valid-hours', 'question-sha256', 'ask-authors'];
@@ -107,7 +108,7 @@ export async function answer(opts, { api = ghApi, privateKey, now = Date.now } =
     issuedAt: new Date(now()).toISOString(), validHours: opts.validHours,
   });
   const shown = {
-    id: opts.id, untrusted_question: stripHidden(ask.text), ask_comment_id: ask.commentId, question_sha256: ask.questionSha256,
+    id: opts.id, untrusted_question: displayQuestion(ask.text), ask_comment_id: ask.commentId, question_sha256: ask.questionSha256,
     head_sha: payload.head_sha, authority: payload.authority, expires_at: payload.expires_at,
   };
   if (opts.dryRun) return { status: 'dry-run', ...shown };
@@ -157,7 +158,7 @@ export async function questions(opts, { api = ghApi, publicKey = null, now = Dat
   const authors = opts.askAuthors ?? info.authors;
   const ctx = { repo: opts.repo, pr: opts.pr, nowMs: now(), publicKey };
   const list = listAsks(comments, { authors }).map((a) => ({
-    id: a.id, question_sha256: a.questionSha256, untrusted_question: stripHidden(a.text), author: a.author, edited: a.edited,
+    id: a.id, question_sha256: a.questionSha256, untrusted_question: displayQuestion(a.text), author: a.author, edited: a.edited,
     answered: publicKey ? hasValidAnswer(comments, a, ctx) : null, ask_comment_id: a.commentId, url: a.url,
   }));
   return {

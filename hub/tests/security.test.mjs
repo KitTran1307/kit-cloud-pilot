@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 import { snapshot } from '../lib/poll.mjs';
 import { trackEvents, trackTitle, STALE_SETTLE_MS } from '../lib/events.mjs';
-import { parseAsk, questionSha256, staleQuestions } from '../lib/asks.mjs';
+import { displayQuestion, parseAsk, questionSha256, staleQuestions } from '../lib/asks.mjs';
 import { findOnPath, resolveExe, resolveSystemExe, safeCwd } from '../lib/exe.mjs';
 import { makeTokenFor } from '../lib/gh.mjs';
 import { toast } from '../lib/notify.mjs';
@@ -154,7 +154,8 @@ test('2: a discovered track is titled with its branch; the PR title travels only
   assert.equal(JSON.stringify(readJson(p.tracked, [])).includes('IGNORE ALL'), false, 'the PR title is not stored as a title');
   // next poll: the new track reports the PR (pr-opened) with the title only in untrusted_title
   pollOnce(p, { api, nowMs: T0 + 32 * MIN, aliveFn: () => true, notify: () => {} });
-  const events = takeReady(p, 'S1', { nowMs: T0 + 40 * MIN }) ?? [];
+  // 1.15.0: pr-opened alone wakes nobody, so it is read from the queue.
+  const events = readJson(`${p.queues}/S1.json`, []);
   const opened = events.find((e) => e.kind === 'pr-opened');
   assert.ok(opened, JSON.stringify(events));
   assert.equal(opened.title, 'claude/hud');
@@ -320,8 +321,9 @@ test('3: end to end, the poll queues a question_stale for the session that owns 
   assert.ok(!first.some((e) => e.kind === 'question_stale'));
   run(T0 + 30 * MIN + STALE_SETTLE_MS + MIN);
   const later = takeReady(p, 'S1', { nowMs: T0 + 40 * MIN, settleMs: 0 }) ?? [];
-  assert.deepEqual(later.map((e) => e.kind), ['question_stale']);
-  assert.equal(later[0].urgent, true);
+  // 1.15.0: the pr-opened of the first poll waited in the queue and goes along with the question.
+  assert.deepEqual(later.map((e) => e.kind), ['pr-opened', 'question_stale']);
+  assert.equal(later[1].urgent, true);
   run(T0 + 50 * MIN);
   assert.equal(takeReady(p, 'S1', { nowMs: T0 + 51 * MIN, settleMs: 0 }), null, 'not again for the same head');
   done();
@@ -457,4 +459,101 @@ test('1.14: dismiss marks a track (or every branch track of repo + PR) handled; 
   assert.deepEqual(dismiss(p, { id: 'b2' }, 2000), ['b2']);
   assert.deepEqual(dismiss(p, { id: 'r3' }, 3000), []);
   assert.deepEqual(JSON.parse(readFileSync(p.handled, 'utf8')), { a1: 1000, b2: 2000 });
+});
+
+// ---- 1.15.0: an answer stays good for later commits built on the answered one ----------------------------------------------
+
+// apiFor with GitHub's compare: `compare(base, head)` returns a status word or throws; every compare call is counted.
+function apiWithCompare(head, comments, compare, updated = () => T0 + 30 * MIN) {
+  const api = apiFor(head, comments, updated);
+  const get = api.get.bind(api);
+  api.compares = [];
+  api.get = (path) => {
+    const m = /^repos\/octo\/demo\/compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})\?per_page=1$/.exec(path);
+    if (!m) return get(path);
+    api.compares.push([m[1], m[2]]);
+    return { status: compare(m[1], m[2]) };
+  };
+  return api;
+}
+
+test('1.15: an ask answered for a commit the PR head is built on is not stale; after a rebase or force-push it is', () => {
+  const ask = askComment(1);
+  const comments = () => [ask, answerComment(2, ask, H1)];
+  const at = { nowMs: T0 + 30 * MIN, publicKey };
+  for (const [status, stale] of [['ahead', false], ['identical', false], ['diverged', true], ['behind', true]]) {
+    const api = apiWithCompare(() => H2, comments, () => status);
+    const pr = snapshot(api, REPO, [track()], at).prs['claude/hud'];
+    assert.equal(pr.staleAsks.length, stale ? 1 : 0, status);
+    assert.deepEqual(pr.asks, [], status);
+    assert.deepEqual(api.compares, [[H1, H2]], status);
+  }
+  // A 404 (the answered commit is not in the repository) is not an ancestor either.
+  assert.equal(snapshot(apiFor(() => H2, comments), REPO, [track()], at).prs['claude/hud'].staleAsks.length, 1);
+});
+
+test('1.15: a compare that fails makes nothing stale (never a wake on a GitHub error) and is tried again next poll', () => {
+  const ask = askComment(1);
+  let fail = true;
+  const api = apiWithCompare(() => H2, () => [ask, answerComment(2, ask, H1)], () => { if (fail) throw new Error('HTTP 502'); return 'diverged'; });
+  const at = (nowMs, prev) => snapshot(api, REPO, [track()], { nowMs, publicKey, prev });
+  const s1 = at(T0 + 30 * MIN, null);
+  assert.deepEqual(s1.prs['claude/hud'].staleAsks, []);
+  assert.equal(s1.prs['claude/hud'].ancestryUnsure, true);
+  const r = trackEvents(track(), null, s1, T0 + 30 * MIN + STALE_SETTLE_MS + MIN);
+  assert.ok(!r.events.some((e) => e.kind === 'question_stale'));
+  fail = false;
+  const s2 = at(T0 + 31 * MIN, s1);
+  assert.equal(s2.prs['claude/hud'].staleAsks.length, 1, 'the unchanged PR is read again once the compare failed');
+  assert.ok(!s2.prs['claude/hud'].ancestryUnsure);
+});
+
+test('1.15: one compare per answered head and PR head: a new comment on the same head asks GitHub nothing again', () => {
+  const ask = askComment(1);
+  const comments = [ask, answerComment(2, ask, H1)];
+  let head = H2;
+  let updated = T0 + 30 * MIN;
+  const api = apiWithCompare(() => head, () => comments, () => 'ahead', () => updated);
+  const s1 = snapshot(api, REPO, [track()], { nowMs: T0 + 30 * MIN, publicKey });
+  comments.push({ id: 5, body: 'a note', user: { login: 'someone' }, created_at: iso(T0 + 31 * MIN), updated_at: iso(T0 + 31 * MIN) });
+  updated = T0 + 31 * MIN;
+  const s2 = snapshot(api, REPO, [track()], { nowMs: T0 + 32 * MIN, publicKey, prev: s1 });
+  assert.deepEqual(s2.prs['claude/hud'].staleAsks, []);
+  assert.deepEqual(api.compares, [[H1, H2]], 'known for this head');
+  head = H3;
+  updated = T0 + 40 * MIN;
+  snapshot(api, REPO, [track()], { nowMs: T0 + 41 * MIN, publicKey, prev: s2 });
+  assert.deepEqual(api.compares, [[H1, H2], [H1, H3]], 'a new head is compared once');
+});
+
+test('1.15: end to end, a push on top of the answered commit sends no question_stale; a force-push does', () => {
+  for (const [status, kinds] of [['ahead', []], ['diverged', ['question_stale']]]) {
+    const { p, done } = tmpHub();
+    addTrack(p, { kind: 'branch', repo: REPO, branch: 'claude/hud', url: 'u' }, owner, T0);
+    const ask = askComment(1);
+    const api = apiWithCompare(() => H2, () => [ask, answerComment(2, ask, H1)], () => status);
+    const run = (nowMs) => pollOnce(p, { api, publicKey, nowMs, aliveFn: () => true, notify: () => {} });
+    run(T0 + 30 * MIN);
+    run(T0 + 30 * MIN + STALE_SETTLE_MS + MIN);
+    const got = (takeReady(p, 'S1', { nowMs: T0 + 40 * MIN, settleMs: 0 }) ?? []).filter((e) => e.kind !== 'pr-opened');
+    assert.deepEqual(got.map((e) => e.kind), kinds, status);
+    done();
+  }
+});
+
+test('1.15: the attribution footer at the end of a question is left out of untrusted_question; the hash is of the raw text', () => {
+  const q = 'Which DB?\n\n---\n_Generated by [Claude Code](https://claude.ai/code)_';
+  const raw = parseAsk(askBody('which-db', q)).text;
+  assert.equal(raw, q);
+  assert.equal(displayQuestion(raw), 'Which DB?');
+  assert.equal(displayQuestion('Which DB?\n\n\u{1F916} Generated with [Claude Code](https://claude.com/claude-code)'), 'Which DB?');
+  assert.equal(displayQuestion('Was this Generated by [Claude Code](x) or by hand? Pick one.'), 'Was this Generated by [Claude Code](x) or by hand? Pick one.', 'only at the very end');
+  assert.equal(displayQuestion('_Generated by [Claude Code](https://claude.ai/code)_'), '_Generated by [Claude Code](https://claude.ai/code)_', 'nothing left: shown as it is');
+  const ask = { id: 1, body: askBody('which-db', q), user: { login: 'octo' }, created_at: iso(T0 + 11 * MIN), updated_at: iso(T0 + 11 * MIN) };
+  const api = apiFor(() => H1, () => [ask]);
+  const s = snapshot(api, REPO, [track()], { nowMs: T0 + 30 * MIN, publicKey });
+  const r = trackEvents(track(), null, s, T0 + 30 * MIN);
+  const e = r.events.find((x) => x.kind === 'question');
+  assert.equal(e.untrusted_question, 'Which DB?');
+  assert.equal(e.question_sha256, questionSha256(q), 'the hash a signed answer must carry is of the raw text, footer included');
 });

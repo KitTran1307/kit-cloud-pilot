@@ -4,11 +4,32 @@ import { execFileSync } from 'node:child_process';
 import { setting } from './config.mjs';
 import { resolveExe, safeCwd } from './exe.mjs';
 import {
-  pendingQuestions, staleQuestions, stripHidden, fileNames, isAgentConfigPath, PR_FILES_PAGE, PR_FILES_PAGES,
+  pendingQuestions, staleQuestions, stripHidden, displayQuestion, fileNames, isAgentConfigPath, PR_FILES_PAGE, PR_FILES_PAGES,
 } from './asks.mjs';
 import { sessionFromBody } from './send.mjs';
 
 const toMs = (iso) => (iso ? Date.parse(iso) : NaN);
+
+// 1.15.0: the cloud side accepts an answer given for an earlier commit that the PR head is built on (channel.mjs
+// answerOnAncestor), so such an ask is not stale: only a rebase or force-push (compare "diverged" / "behind") is.
+// `known` holds the compare status per "answered...head" pair for the current head, carried from the last look (one
+// call per new head). Returns { stale, unsure }: unsure when a compare failed and no answered head is known to be an
+// ancestor; the ask is then not stale this poll (never a wake on a GitHub error) and is looked at again next poll.
+// A 404 (the answered commit is not in the repository) is a known answer: not an ancestor.
+function staleAfterCompare(api, repo, ask, headSha, known) {
+  let unsure = false;
+  for (const base of ask.answeredHeads ?? [ask.answeredHead]) {
+    const key = `${String(base).toLowerCase()}...${headSha.toLowerCase()}`;
+    if (!(key in known)) {
+      try {
+        const res = api.get(`repos/${repo}/compare/${encodeURIComponent(base)}...${encodeURIComponent(headSha)}?per_page=1`);
+        known[key] = typeof res?.status === 'string' ? res.status.slice(0, 20) : 'none';
+      } catch { unsure = true; continue; }
+    }
+    if (known[key] === 'ahead' || known[key] === 'identical') return { stale: false, unsure: false };
+  }
+  return { stale: !unsure, unsure };
+}
 
 export function ciOf(checkRuns, status) {
   const runs = checkRuns?.check_runs ?? [];
@@ -208,10 +229,11 @@ export function snapshot(api, repo, tracks, { nowMs = Date.now(), publicKey = nu
     // or no checks yet within CI_SETTLE_MS of the head first being seen).
     // While an ask is pending its comment is re-read every poll (304 when unchanged): an edit to a comment may not
     // move the PR's updated_at, and an edited ask must be reported as unanswerable.
+    // A compare that failed last time (ancestryUnsure) is tried again.
     const same = before && before.number === pr.number && before.updatedMs === pr.updatedMs && before.headSha === pr.headSha
-      && 'comments' in before && !(before.asks ?? []).length;
+      && 'comments' in before && !(before.asks ?? []).length && !before.ancestryUnsure;
     if (same) {
-      for (const k of ['comments', 'lastComment', 'lastCommentAuthor', 'asks', 'staleAsks', 'touches_agent_config', 'agent_config_files', 'agent_config_check']) if (k in before) pr[k] = before[k];
+      for (const k of ['comments', 'lastComment', 'lastCommentAuthor', 'asks', 'staleAsks', 'ancestry', 'touches_agent_config', 'agent_config_files', 'agent_config_check']) if (k in before) pr[k] = before[k];
     } else {
       const comments = prComments(api, repo, pr.number);
       pr.comments = comments.length;
@@ -219,12 +241,20 @@ export function snapshot(api, repo, tracks, { nowMs = Date.now(), publicKey = nu
       pr.lastCommentAuthor = comments.at(-1)?.user?.login ?? '';
       const authors = askAuthors ?? (pr.author ? [pr.author.toLowerCase()] : []);
       pr.asks = pendingQuestions(comments, { repo, pr: pr.number, publicKey, nowMs, authors }).map((a) => ({
-        id: a.id, commentId: a.commentId, sha: a.questionSha256, author: a.author, edited: a.edited, createdMs: a.createdMs, text: stripHidden(a.text).slice(0, 2000),
+        id: a.id, commentId: a.commentId, sha: a.questionSha256, author: a.author, edited: a.edited, createdMs: a.createdMs, text: displayQuestion(a.text).slice(0, 2000),
       }));
-      // An answer signed for an earlier head of the PR: the cloud side will not accept it (see staleQuestions).
-      pr.staleAsks = staleQuestions(comments, { repo, pr: pr.number, publicKey, nowMs, headSha: pr.headSha, authors }).map((a) => ({
-        id: a.id, commentId: a.commentId, sha: a.questionSha256, author: a.author, answeredHead: a.answeredHead, createdMs: a.createdMs, text: stripHidden(a.text).slice(0, 2000),
+      // An answer signed for a commit the PR head is not built on (a rebase or force-push since): the cloud side will not
+      // accept it (see staleQuestions, staleAfterCompare).
+      const known = before?.headSha === pr.headSha ? { ...(before.ancestry ?? {}) } : {};
+      delete pr.ancestryUnsure;
+      pr.staleAsks = staleQuestions(comments, { repo, pr: pr.number, publicKey, nowMs, headSha: pr.headSha, authors }).filter((a) => {
+        const { stale, unsure } = staleAfterCompare(api, repo, a, pr.headSha, known);
+        if (unsure) pr.ancestryUnsure = true;
+        return stale;
+      }).map((a) => ({
+        id: a.id, commentId: a.commentId, sha: a.questionSha256, author: a.author, answeredHead: a.answeredHead, createdMs: a.createdMs, text: displayQuestion(a.text).slice(0, 2000),
       }));
+      if (Object.keys(known).length) pr.ancestry = known; else delete pr.ancestry;
       if (pr.asks.length || pr.staleAsks.length) Object.assign(pr, agentConfigCheck(api, repo, pr.number));
     }
     pr.headSeenMs = before?.headSha === pr.headSha && before?.headSeenMs ? before.headSeenMs : nowMs;

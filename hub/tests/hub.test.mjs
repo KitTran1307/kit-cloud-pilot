@@ -244,12 +244,13 @@ test('pollOnce: one poll for the repo, events queued for the owner, handed over 
   // S1 alive; S5 dead and nobody else waits -> its events stay queued and the person is told.
   pollOnce(p, { api, nowMs: T0 + 30 * MIN, aliveFn: (pid) => pid === 11, notify: (a, b) => toasts.push(b), cleanup: true });
   assert.equal(api.calls.filter((c) => c.includes('per_page=50')).length, 1, 'one PR list call for both tracks');
+  // 1.15.0: pr-opened needs nobody: it waits in the queue and goes along with the next event that does.
   let q = takeReady(p, 'S1', { nowMs: T0 + 30 * MIN + 61_000 });
-  assert.deepEqual(q.map((e) => e.kind), ['pr-opened']);
+  assert.equal(q, null);
   merged = true;
   pollOnce(p, { api, nowMs: T0 + 70 * MIN, aliveFn: (pid) => pid === 11, notify: (a, b) => toasts.push(b) , cleanup: true });
   q = takeReady(p, 'S1', { nowMs: T0 + 70 * MIN });
-  assert.deepEqual(q.map((e) => e.kind), ['merged'], 'urgent: no settle wait');
+  assert.deepEqual(q.map((e) => e.kind), ['pr-opened', 'merged'], 'urgent: no settle wait');
   assert.deepEqual(api.deleted, [`repos/${REPO}/git/refs/heads/claude/hud`]);
   assert.equal(readJson(p.tracked, []).find((t) => t.branch === 'claude/hud').active, false);
   // S5's branch went quiet past an hour: stalled, owner dead -> toast
@@ -304,8 +305,9 @@ test('pollOnce hands a dead owner track to a live waiting session on the same re
   });
   const toasts = [];
   pollOnce(p, { api, nowMs: T0 + 30 * MIN, aliveFn: (pid) => pid === process.pid, notify: (a, b) => toasts.push(b) , cleanup: true });
-  const q = takeReady(p, 'HEIR', { nowMs: T0 + 30 * MIN + 61_000 });
-  assert.deepEqual(q.map((e) => [e.kind, e.handed_over]), [['pr-opened', true]]);
+  // 1.15.0: pr-opened alone wakes nobody; it is queued for the heir.
+  assert.equal(takeReady(p, 'HEIR', { nowMs: T0 + 30 * MIN + 61_000 }), null);
+  assert.deepEqual(readJson(`${p.queues}/HEIR.json`, []).map((e) => [e.kind, e.handed_over]), [['pr-opened', true]]);
   assert.equal(readJson(p.tracked, [])[0].owner.sessionId, 'HEIR');
   assert.equal(toasts.length, 0);
   done();
@@ -363,7 +365,7 @@ test('writeState lists the sessions with a live waiter and the unread events of 
   const { p, done } = tmpHub();
   addTrack(p, { kind: 'branch', repo: REPO, branch: 'claude/a' }, { sessionId: 'S1', pid: 11, account: 'w' }, T0);
   addTrack(p, { kind: 'branch', repo: REPO, branch: 'claude/b' }, { sessionId: 'S2', pid: 12, account: 'w' }, T0);
-  enqueue(p, 'S1', [{ kind: 'pr-opened', urgent: false, at: T0 }]);
+  enqueue(p, 'S1', [{ kind: 'stalled', urgent: false, at: T0 }]);
   writeJson(`${p.waiters}/S2.222.json`, { sessionId: 'S2', waiterPid: 222 });
   writeJson(`${p.waiters}/S1.111.json`, { sessionId: 'S1', waiterPid: 111 });
   writeState(p, {}, T0 + MIN, (pid) => pid === 222);

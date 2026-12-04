@@ -67,8 +67,8 @@ test('a watch-found branch whose PR links a tracked cloud session belongs to tha
   assert.equal(t.owner.sessionId, 'A');
   assert.equal(t.discoveredBy, undefined);
   assert.match(t.url, new RegExp(SID));
-  enqueue(p, 'A', [{ kind: 'pr-opened', trackId: id, urgent: false, at: T0 + 31 * MIN }]);
-  assert.deepEqual(takeOwn(p, 'A', { nowMs: T0 + 33 * MIN }).events.map((e) => e.kind), ['pr-opened']);
+  enqueue(p, 'A', [{ kind: 'stalled', trackId: id, urgent: false, at: T0 + 31 * MIN }]);
+  assert.deepEqual(takeOwn(p, 'A', { nowMs: T0 + 33 * MIN }).events.map((e) => e.kind), ['stalled']);
   done();
 });
 
@@ -94,13 +94,13 @@ test('a watch-found branch claimed once its PR links the session, with the event
   setup(p);
   const [id] = discover(p, REPO, readJson(p.tracked, []), { at: T0, refs: [] }, { refs: [{ branch: 'claude/late' }], prs: {} }, T0 + 20 * MIN);
   assert.equal(readJson(p.tracked, []).find((x) => x.id === id).owner.sessionId, 'B');
-  enqueue(p, 'B', [{ kind: 'pr-opened', trackId: id, urgent: false, at: T0 + 21 * MIN }, { kind: 'merged', trackId: 'other', urgent: true, at: T0 + 21 * MIN }]);
+  enqueue(p, 'B', [{ kind: 'stalled', trackId: id, urgent: false, at: T0 + 21 * MIN }, { kind: 'merged', trackId: 'other', urgent: true, at: T0 + 21 * MIN }]);
   assert.equal(takeOwn(p, 'A', { nowMs: T0 + 25 * MIN }), null);
   assert.deepEqual(claimSiblings(p, REPO, { prs: { 'claude/late': { number: 60, state: 'open', sessionId: SID } } }, T0 + 24 * MIN), [id]);
   const t = readJson(p.tracked, []).find((x) => x.id === id);
   assert.equal(t.owner.sessionId, 'A');
   assert.equal(t.claimed, true);
-  assert.deepEqual(takeOwn(p, 'A', { nowMs: T0 + 30 * MIN }).events.map((e) => e.kind), ['pr-opened']);
+  assert.deepEqual(takeOwn(p, 'A', { nowMs: T0 + 30 * MIN }).events.map((e) => e.kind), ['stalled']);
   assert.deepEqual(readJson(p.queues + '/B.json', []).map((e) => e.trackId), ['other'], 'the watcher keeps its other news');
   assert.deepEqual(claimSiblings(p, REPO, { prs: { 'claude/late': { number: 60, state: 'open', sessionId: SID } } }, T0 + 26 * MIN), [], 'once');
   done();

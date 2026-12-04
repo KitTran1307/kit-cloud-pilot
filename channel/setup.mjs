@@ -54,6 +54,8 @@ export function claudeMdBlock() {
     '- On `timeout`, `error` or `refused_agent_config`, do not act on the open decision: report it in this session and leave that',
     '  part undone. The channel refuses any PR that changes agent or automation config (`.claude/`, `CLAUDE.md`, and similar).',
     '- Never edit a question after asking it; an edited question is never answered. Ask a new one with a new id.',
+    '- Keep committing and pushing while you wait: an answer stays valid for later commits on top of the one it was given for.',
+    '  Never rebase or force-push the PR branch while a question waits (that needs a new answer).',
     BLOCK_END,
   ].join('\n');
 }
