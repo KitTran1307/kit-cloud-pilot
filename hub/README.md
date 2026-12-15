@@ -17,7 +17,8 @@ cloud-pilot status [--json]
 cloud-pilot doctor                           # node, gh, gh login, data folder: one JSON line
 cloud-pilot stop
 bash hub-wait.sh [--max-min 240] [--settle-sec 60]   # wait for this session's events (run in the background)
-cloud-pilot take [--settle-sec 60]           # one look, no waiting: this session's events, then gone from the queue
+cloud-pilot take [--settle-sec 60] [--hold]  # one look, no waiting: this session's events, then gone from the queue
+cloud-pilot take --ack                       # after --hold: the events reached Claude, forget the held copy
 ```
 
 The calling session is read from `CLAUDE_CODE_SESSION_ID`, `CLAUDE_PID` and `CLAUDE_CONFIG_DIR`, which Claude Code
@@ -100,6 +101,10 @@ sets in its tool shells. `track`, `watch` and `wait` start the hub when it is no
   session about a branch nobody there asked for. Questions are the exception: a question on any branch the session's
   watch found is taken too, since a cloud session that asks waits on someone. Tracks a session took over
   (`handed_over`) count as its own.
+- `take --hold` (1.18.0) also keeps what it returns in `queue/<session>.held.json` until `take --ack`; a held copy
+  older than 2 min comes back with the next `take --hold`, so events taken by a session that closed or reloaded before
+  handing them to Claude are not lost (at worst they arrive twice). Queues and held copies of sessions that own no
+  live track and wait nowhere are deleted once drained, or after 7 days unread.
 - Routing (1.17.0): a cloud session's events go only to the local session that started it (or tracked or claimed its
   branch), never to other sessions open on the same repo. While that session is gone (closed, `/clear`, its process
   now runs another session) or not reading (an urgent event unread for 15 min), its events wait in its queue and a

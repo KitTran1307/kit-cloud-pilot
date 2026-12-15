@@ -3,7 +3,7 @@
   "private": true,
   "description": "Dev tooling only (check); cloud-pilot itself has no dependencies",
   "scripts": {
-    "check": "bash -n hub/hub-wait.sh && node scripts/check.mjs && node --test checks/protocol.test.mjs checks/keys.test.mjs checks/answer.test.mjs checks/route.test.mjs && claude plugin validate .",
+    "check": "bash -n hub/hub-wait.sh && node scripts/check.mjs && node --test checks/protocol.test.mjs checks/keys.test.mjs checks/answer.test.mjs checks/route.test.mjs checks/take.test.mjs checks/poll.test.mjs && claude plugin validate .",
     "smoke": "node checks/smoke.mjs",
     "ship": "node ../kit-claude-mods/.private/release/release.mjs check --repo ."
   },

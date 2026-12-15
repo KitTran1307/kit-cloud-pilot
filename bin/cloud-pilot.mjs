@@ -7,7 +7,7 @@
 //   cloud-pilot watch --repo owner/name | unwatch --repo owner/name   track new claude/* branches by themselves
 //   cloud-pilot race --brief-file <file> [--n 2..3] [--transfer-from <id>] | race check|settle|status --race <id>   2-3 cloud sessions on one task, the first verified wins
 //   cloud-pilot wait [--max-min 240]          wait for this session's events (one JSON line); run in the background
-//   cloud-pilot take [--settle-sec 60]        this session's events now, no waiting (for a plugin such as kit-cloud)
+//   cloud-pilot take [--settle-sec 60] [--hold | --ack]  this session's events now, no waiting (for a plugin such as kit-cloud)
 //   cloud-pilot account [--ok <name>]         accounts set aside after a no-push; --ok once GitHub is reconnected
 //   cloud-pilot status [--json] | untrack --id <id> | dismiss --id <id> | --repo o/n --pr N | stop | doctor
 //   cloud-pilot channel keygen|fingerprint|setup <repo>|ask|wait   signed question channel

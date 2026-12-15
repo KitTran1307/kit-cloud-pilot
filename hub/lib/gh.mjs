@@ -20,7 +20,8 @@ function runGh(args, token) {
     const env = token ? { ...process.env, GH_TOKEN: token } : process.env;
     return { out: execFileSync(resolveExe('gh'), args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, windowsHide: true, maxBuffer: 1 << 26, env, cwd: safeCwd() }) };
   } catch (err) {
-    return { out: String(err.stdout ?? ''), err: String(err.stderr || err.message) };
+    // A timeout, overflowed buffer or kill leaves a cut-off body: flagged so it is never read as an answer.
+    return { out: String(err.stdout ?? ''), err: String(err.stderr || err.message), broken: Boolean(err.killed || err.signal || err.code === 'ETIMEDOUT' || err.code === 'ENOBUFS') };
   }
 }
 
@@ -48,10 +49,16 @@ export function makeTokenFor({ exec = execFileSync, now = Date.now } = {}) {
 const ownerOf = (path) => (String(path).match(/^repos\/([^/]+)\//) || [])[1] || '';
 export const ETAG_KEEP_MS = 3 * 24 * 3600_000; // cache entries unused this long are dropped at flush
 export const CACHE_MAX_BODY = 256 * 1024; // larger answers are not kept in the ETag cache
+export const RETRY_MS = 2000;
+// compare answers can carry 200 KB of files; callers read only these fields
+const isCompare = (path) => /^repos\/[^/]+\/[^/]+\/compare\//.test(path);
+const pickCompare = (b) => (b && typeof b === 'object' ? { status: b.status, ahead_by: b.ahead_by, behind_by: b.behind_by } : b);
+const blip = (res, err) => [502, 503, 504].includes(res.status) || (!res.status && /error connecting/i.test(err ?? ''));
+function sleepSync(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
 
 // makeApi(etagFile) -> { get(path, { notFound }) -> parsed JSON, stats }. A 404 answers null, or throws with
 // { notFound: 'throw' } (a repo-level read: 404 there means no access, never "nothing there"). Other failures throw.
-export function makeApi(etagFile, { run = runGh, save = true, tokenFor = () => null, now = Date.now, onCall = () => {} } = {}) {
+export function makeApi(etagFile, { run = runGh, save = true, tokenFor = () => null, now = Date.now, onCall = () => {}, sleep = sleepSync } = {}) {
   const cache = readJson(etagFile, {}, { cache: true });
   const stats = { calls: 0, notModified: 0, fetched: 0 };
   let dirty = false;
@@ -63,23 +70,31 @@ export function makeApi(etagFile, { run = runGh, save = true, tokenFor = () => n
       const hit = cache[path];
       const args = ['api', '-i', path];
       if (hit?.etag) args.push('-H', `If-None-Match: ${hit.etag}`);
-      const { out, err } = run(args, tokenFor(ownerOf(path)));
-      const res = parseInclude(out);
+      let { out, err, broken } = run(args, tokenFor(ownerOf(path)));
+      let res = parseInclude(out);
+      if (!broken && blip(res, err)) {
+        sleep(RETRY_MS);
+        ({ out, err, broken } = run(args, tokenFor(ownerOf(path))));
+        res = parseInclude(out);
+      }
+      if (broken) throw new Error(`gh api ${path} failed: ${(err || 'gh did not finish').trim().split('\n')[0]}`);
       if (res.status === 304 && hit) {
         stats.notModified += 1;
         if (now() - (hit.used ?? 0) > 3600_000) { hit.used = now(); dirty = true; } // coarse: no rewrite on every 304
-        return hit.body;
+        return isCompare(path) ? pickCompare(hit.body) : hit.body;
       }
       if (res.status === 404) {
         if (notFound === 'throw') throw new Error(`gh api ${path}: 404 (no access with the ${ownerOf(path)} login, or the repo is gone)`);
         return null;
       }
       if (res.status >= 200 && res.status < 300) {
+        if (err) throw new Error(`gh api ${path} failed: ${err.trim().split('\n')[0]}`);
         stats.fetched += 1;
-        const body = res.body.trim() ? JSON.parse(res.body) : null;
+        const full = res.body.trim() ? JSON.parse(res.body) : null;
+        const body = isCompare(path) ? pickCompare(full) : full;
         // A large answer (say a page of long comments someone flooded a public PR with) is used but not cached, so
         // the cache file the hub rewrites stays small.
-        if (res.etag && res.body.length <= CACHE_MAX_BODY) { cache[path] = { etag: res.etag, body, used: now() }; dirty = true; }
+        if (res.etag && JSON.stringify(body ?? null).length <= CACHE_MAX_BODY) { cache[path] = { etag: res.etag, body, used: now() }; dirty = true; }
         else if (cache[path]) { delete cache[path]; dirty = true; }
         return body;
       }

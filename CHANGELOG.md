@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.18.0
+
+- **No cloud news lost when a session closes at the wrong moment.** `take --hold` keeps a copy of what a plugin took
+  until `take --ack`; if the session closes, is cleared or reloads before Claude got it, the next take returns it
+  again (kit-cloud 2.17.0 uses it).
+- **A GitHub hiccup no longer breaks a poll.** A `gh` call that timed out or was cut off is never read as an answer
+  (it caused "Unterminated string in JSON" failures), and a 502/503/504 or a failed connection is retried once.
+- **Fewer pointless "stalled" wake-ups.** No `stalled` when the session already got `no-push`, its PR is ready to
+  merge for this commit, or a question is waiting.
+- **Smaller state.** Compare answers keep only their status in the ETag cache (it had grown to 1.6 MB), and queues of
+  sessions that own nothing are deleted after 7 days unread.
+- **Clearer start failures.** On Windows a brief that gets too long once quoted is refused with a clear message (it
+  failed with "error 206"), and a start that times out (now 180 s) says a cloud session may already exist.
+- `install.json` now carries the real version, so kit-cloud's `/cloud doctor` stops warning about an old cloud-pilot.
+
 ## 1.17.0
 
 - **Cloud news reaches only the session that started the cloud session.** When that local session closed, was

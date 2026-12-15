@@ -293,20 +293,33 @@ export function peekQueue(p, sessionId, { nowMs = Date.now(), settleMs = 60_000 
 // this session registered itself. Events of branches a repo watch found on its own stay queued for a waiter that asks
 // for them (hub-wait), so a session is never woken about cloud work it did not start. Questions are the exception: a
 // cloud session that asks waits on someone, so the session watching its repository hears it, started there or not.
-export function takeOwn(p, sessionId, { nowMs = Date.now(), settleMs = 60_000 } = {}) {
+// hold: the taken events are also kept in <sid>.held.json until `take --ack`, so a session that closes (or a plugin
+// that reloads) between taking and handing them to Claude loses nothing: a later take returns them again.
+export const HOLD_RETRY_MS = 120_000;
+const heldFile = (p, sessionId) => queueFile(p, sessionId).replace(/\.json$/, '.held.json');
+
+export function takeOwn(p, sessionId, { nowMs = Date.now(), settleMs = 60_000, hold = false } = {}) {
   return withLock(p, () => {
     const file = queueFile(p, sessionId);
     const q = readJson(file, [], { cache: true });
-    if (!q.length) return null;
+    const held = hold ? readJson(heldFile(p, sessionId), null) : null;
+    const again = held && Array.isArray(held.events) && nowMs - (held.heldMs ?? 0) >= HOLD_RETRY_MS ? held.events : [];
+    if (!q.length && !again.length) return null;
     const found = new Set(readJson(p.tracked, []).filter((t) => t.discoveredBy && !t.claimed).map((t) => t.id));
     // Handed over from a session that ended: nobody else will read it, so this session hears it, watch-found or not.
     const kept = (e) => found.has(e.trackId) && !ASK_KINDS.has(e.kind) && !e.handed_over;
     const own = q.filter((e) => !kept(e));
     const d = due(own, nowMs, settleMs);
-    if (!d?.due) return d;
-    writeJson(file, q.filter(kept));
-    return { events: own };
+    if (!d?.due && !again.length) return d;
+    const events = [...again, ...(d?.due ? own : [])];
+    if (d?.due) writeJson(file, q.filter(kept));
+    if (hold) writeJson(heldFile(p, sessionId), { heldMs: nowMs, events: held && !again.length ? [...(held.events ?? []), ...events] : events });
+    return { events };
   });
+}
+
+export function ackHeld(p, sessionId) {
+  return withLock(p, () => { remove(heldFile(p, sessionId)); return true; });
 }
 
 export function takeReady(p, sessionId, opts = {}) {
@@ -392,7 +405,8 @@ function cmdTake(p, flags) {
   // to another session or toasted as gone while it is open.
   if (!me.sessionId.startsWith('manual-')) refreshOwnerPid(p, me);
   const settleMs = Math.min(Number(flags['settle-sec'] ?? 60), 600) * 1000;
-  const got = takeOwn(p, me.sessionId, { settleMs });
+  if (flags.ack) { ackHeld(p, me.sessionId); console.log(JSON.stringify({ status: 'acked' })); return; }
+  const got = takeOwn(p, me.sessionId, { settleMs, hold: Boolean(flags.hold) });
   if (got?.events) console.log(JSON.stringify({ status: 'events', count: got.events.length, events: got.events }));
   else if (got?.settleMs) console.log(JSON.stringify({ status: 'settling', retry_sec: Math.max(1, Math.ceil(got.settleMs / 1000)) }));
   else console.log(JSON.stringify({ status: 'empty' }));
@@ -818,12 +832,18 @@ function prune(p, nowMs = Date.now(), aliveFn = isAlive) {
     const list = readJson(p.tracked, []);
     const kept = list.filter((t) => t.active || nowMs - (t.endedMs ?? t.createdMs) < KEEP_FINISHED_MS);
     if (kept.length !== list.length) writeJson(p.tracked, kept, { backup: true });
-    // Drained queues of sessions that own nothing and wait nowhere are deleted (news that needs nobody left in one too).
-    const owners = new Set(kept.filter((t) => t.active).map((t) => t.owner?.sessionId));
+    // Queues (and held takes) of sessions that own nothing and wait nowhere are deleted once drained, or after a week
+    // unread: nobody is left to read them.
+    const owners = new Set(kept.filter((t) => t.active).map((t) => String(t.owner?.sessionId ?? '').replace(/[^\w.-]/g, '_')));
     const waiting = new Set(liveWaiters(p, aliveFn).map((w) => w.sessionId.replace(/[^\w.-]/g, '_')));
     for (const f of listJson(p.queues)) {
-      const sid = f.split(/[\\/]/).pop().replace(/\.json$/, '');
-      if (!owners.has(sid) && !waiting.has(sid) && !readJson(f, [], { cache: true }).some((e) => !isInfoEvent(e))) remove(f);
+      const sid = f.split(/[\\/]/).pop().replace(/\.json$/, '').replace(/\.held$/, '');
+      if (owners.has(sid) || waiting.has(sid)) continue;
+      let stale = false;
+      try { stale = nowMs - statSync(f).mtimeMs > KEEP_FINISHED_MS; } catch { /* gone meanwhile */ }
+      const body = readJson(f, [], { cache: true });
+      const unread = Array.isArray(body) ? body.some((e) => !isInfoEvent(e)) : Boolean(body?.events?.length);
+      if (stale || !unread) remove(f);
     }
     // A brief copy (start keeps one for a local takeover) goes with its track; one no track names, after an hour.
     const named = new Set(kept.map((t) => t.briefFile).filter(Boolean).map((f) => f.split(/[\\/]/).pop()));

@@ -202,7 +202,10 @@ export async function startRace(raw, deps = {}) {
   const plan = [];
   for (let i = 1; i <= n; i += 1) {
     const branch = checkBranch('claude/' + slug + (n > 1 || !transfer ? '-w' + i : '-t'));
-    const brief = checkBrief(workerBrief({ base, index: i, n, raceId: id, branch, variation: variationFor(i - 1, raw.variation), findings }));
+    const brief = (() => {
+      const full = workerBrief({ base, index: i, n, raceId: id, branch, variation: variationFor(i - 1, raw.variation), findings });
+      return checkBrief(full, { raceText: full.length - base.length });
+    })();
     plan.push({ index: i, branch, brief });
   }
   const race = { id, createdMs: (deps.now ?? Date.now)(), status: 'running', transferFrom: predecessor ? predecessor.id : null, workers: [], winner: null };

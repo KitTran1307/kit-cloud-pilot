@@ -169,7 +169,7 @@ export async function main(argv, opts = {}) {
     handle = null;
 
     if (res.kind === 'prompt') throw new StartError(promptError(res.prompt, cwd), { prompt: res.prompt, tail: tailOf(res.text) });
-    if (res.kind === 'timeout') throw new StartError(`no cloud session URL within ${args.timeoutSec}s`, { tail: tailOf(res.text) });
+    if (res.kind === 'timeout') throw new StartError(`no cloud session URL within ${args.timeoutSec}s. A cloud session may already have been created: check claude.ai/code before starting again`, { tail: tailOf(res.text) });
     if (res.kind === 'exit') {
       const why = explain ? explain(res.info) : '';
       const code = childExit(res.info);

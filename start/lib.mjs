@@ -5,7 +5,9 @@ import path from 'node:path';
 import { setting } from '../hub/lib/config.mjs';
 
 export const MAX_BRIEF = 24000; // a Windows command line stops at 32,767 characters; the brief is one argument of it
-export const DEFAULT_TIMEOUT_SEC = 90;
+export const DEFAULT_TIMEOUT_SEC = 180;
+export const WIN_CMDLINE_MAX = 32767;
+const WIN_CMDLINE_OVERHEAD = 600; // exe path, flags, title and settings file around the brief
 export const MAX_TIMEOUT_SEC = 3600;
 export const TAIL_CHARS = 2000;
 export const TITLE_MAX = 200;
@@ -139,11 +141,32 @@ export function checkMode(mode) {
 
 // The brief as it will be passed to claude. A byte-order mark (Windows editors) is dropped; empty, oversized or
 // NUL-containing briefs are refused (a NUL cannot be part of a process argument).
-export function checkBrief(text) {
+// Length of one argument after Windows quoting (same rules as Quote in conpty.ps1).
+export function winQuotedLength(arg) {
+  if (arg.length > 0 && !/[ \t\n\v"]/.test(arg)) return arg.length;
+  let len = 2;
+  let slashes = 0;
+  for (const c of arg) {
+    if (c === '\\') { slashes += 1; continue; }
+    len += c === '"' ? slashes * 2 + 2 : slashes + c.length;
+    slashes = 0;
+  }
+  return len + slashes * 2;
+}
+
+// raceText: how many characters of the brief were added by race.mjs, named in the Windows length message.
+export function checkBrief(text, { platform = process.platform, raceText = 0 } = {}) {
   const brief = String(text ?? '').replace(/^\ufeff/, '');
   if (!brief.trim()) throw new StartError('the brief is empty');
   if (brief.length > MAX_BRIEF) throw new StartError(`the brief is ${brief.length} characters; keep it under ${MAX_BRIEF} (point at repository files instead of pasting them)`);
   if (brief.includes('\0')) throw new StartError('the brief contains a NUL character');
+  if (platform === 'win32') {
+    const quoted = winQuotedLength(briefArg(brief)) + WIN_CMDLINE_OVERHEAD;
+    if (quoted > WIN_CMDLINE_MAX) {
+      const race = raceText ? ` (${raceText} characters of it are the race text added to each worker brief)` : '';
+      throw new StartError(`brief too long once quoted for Windows: ${quoted} chars, limit ${WIN_CMDLINE_MAX}${race}; shorten it`);
+    }
+  }
   return brief;
 }
 

@@ -67,7 +67,7 @@ node start/index.mjs [--cwd <repo>] (--brief-file <file> | --brief "<text>") [op
 | `--brief "<text>"` | The task on the command line. Exactly one of `--brief` and `--brief-file` is required. |
 | `--branch claude/<slug>` | The branch the session works on. Default: taken from the brief, see below. |
 | `--title "<text>"` | Title shown by the hub (at most 200 characters). Default: the brief's first markdown heading (`# ...`) within its first 30 lines, outside code fences; else its first line that has a letter or digit in it, cut at the first sentence end (`. `, ` — `, `; `) that leaves at least 12 characters; at most 100 characters. |
-| `--timeout <sec>` | How long to wait for the session link. Default 90, at most 3600. Setting up Python on first use is not counted. |
+| `--timeout <sec>` | How long to wait for the session link. Default 180, at most 3600. Setting up Python on first use is not counted. |
 | `--permission-mode <m>` | The session's permission mode (default `CLOUD_PILOT_PERMISSION_MODE`, else claude's own default). |
 | `--model <m>` | The session's lead model: an alias (`sonnet`, `haiku`) or a full name (default `CLOUD_PILOT_MODEL`, else the account default). |
 | `--effort <e>` | The session's effort level (default `CLOUD_PILOT_EFFORT`). |
@@ -143,7 +143,7 @@ Success:
 Failure:
 
 ```
-{"ok":false,"error":"no cloud session URL within 90s","tail":"...last 2,000 characters of cleaned output..."}
+{"ok":false,"error":"no cloud session URL within 180s. A cloud session may already have been created: check claude.ai/code before starting again","tail":"...last 2,000 characters of cleaned output..."}
 ```
 
 `tail` is only present when `claude` printed something. `prompt` (`trust`, `login`, `picker` or `confirm`) is present when

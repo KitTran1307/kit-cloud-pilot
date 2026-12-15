@@ -17,6 +17,15 @@ async function dataDir($: EngineInterface): Promise<string> {
   return `${trimSlash(home)}/.claude/cloud-pilot`
 }
 
+/** The installed version from plugin.json, so other plugins can compare it; VERSION when unreadable. */
+async function pluginVersion($: EngineInterface): Promise<string> {
+  try {
+    const v = (JSON.parse(String(await $.fs.read(`${trimSlash($.plugin.root)}/.claude-plugin/plugin.json`))) as { version?: unknown }).version
+    if (typeof v === 'string' && /^\d+\.\d+\.\d+/.test(v.trim())) return v.trim()
+  } catch { /* fall back */ }
+  return VERSION
+}
+
 export function cliPath(root: string): string {
   return `${trimSlash(root).replace(/\\/g, '/')}/bin/cloud-pilot.mjs`
 }
@@ -36,7 +45,7 @@ export const register: Register = on => {
       await $.command.register({ name: 'pilot', description: 'cloud-pilot: tracked cloud sessions, doctor, help', argumentHint: '[status | doctor | help]' })
       const dir = await dataDir($)
       await $.fs.write(`${dir}/install.json`, JSON.stringify({
-        root: $.plugin.root, cli: cliPath($.plugin.root), version: VERSION, updatedMs: await $.clock.now(),
+        root: $.plugin.root, cli: cliPath($.plugin.root), version: await pluginVersion($), updatedMs: await $.clock.now(),
       }, null, 2) + '\n')
     } catch { /* never block a session from starting */ }
     return next(e)

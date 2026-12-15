@@ -292,7 +292,9 @@ function branchTrack(track, now, nowMs) {
       view = { state: 'abandoned', detail: `abandoned (${Math.round(idle / 3600000)} h idle)` };
     } else if (idle >= QUIET_MS && memo.stalledAt !== last) {
       memo.stalledAt = last;
-      events.push(ev(track, 'stalled', { idle_min: Math.round(idle / 60000), pr_url: pr?.url }));
+      // Already told in a stronger way: no push at all, ready to merge for this head, or a question waiting.
+      const toldElse = memo.noPush || (pr && ((memo.ready && memo.ready === pr.headSha) || (pr.asks ?? []).length || staleNow(pr, nowMs).length));
+      if (!toldElse) events.push(ev(track, 'stalled', { idle_min: Math.round(idle / 60000), pr_url: pr?.url }));
     }
     if (!view) {
       const mins = Math.round(idle / 60000);
