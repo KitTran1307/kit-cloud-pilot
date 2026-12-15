@@ -10,7 +10,7 @@ import { sessionFromBody } from './send.mjs';
 
 const toMs = (iso) => (iso ? Date.parse(iso) : NaN);
 
-// 1.15.0: the cloud side accepts an answer given for an earlier commit that the PR head is built on (channel.mjs
+// The cloud side accepts an answer given for an earlier commit that the PR head is built on (channel.mjs
 // answerOnAncestor), so such an ask is not stale: only a rebase or force-push (compare "diverged" / "behind") is.
 // `known` holds the compare status per "answered...head" pair for the current head, carried from the last look (one
 // call per new head). Returns { stale, unsure }: unsure when a compare failed and no answered head is known to be an

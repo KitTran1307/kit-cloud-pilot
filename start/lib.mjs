@@ -154,7 +154,7 @@ export function briefArg(brief) {
 
 // claude --cloud sends --model and --effort with the new session (session_context.model / effort_level).
 // settingsFile: a JSON file passed as --settings; it pins remote.defaultEnvironmentId (flag settings are a trusted source
-// for it: checked on real sessions with claude 2.1.332; 2.1.300 and 2.1.330 know the key too). Without it the session runs
+// for it). Without it the session runs
 // in the account's default environment, not the repo's.
 export function claudeArgv(prefix, brief, mode, { model, effort, settingsFile } = {}) {
   return [
@@ -197,8 +197,7 @@ const SENTENCE_END = /\. | \u2014 |; /g;
 const SHORTEST_CUT = 12; // a cut that leaves fewer characters says too little ("Repo X (Y).")
 const hasWord = (t) => /[\p{L}\p{N}]/u.test(t);
 
-// The title of a brief given no --title. 2026-12-04: 39 of 173 sessions were titled with a long instruction line
-// ("Repo X (Y). Branch: claude/z — create it from main, push it ..."). So: the first markdown heading (# ...) within
+// The title of a brief given no --title: a long instruction line ("Repo X (Y). Branch: claude/z — ...") makes a bad title. So: the first markdown heading (# ...) within
 // the first 30 lines, outside code fences; else the first line with a letter or digit in it (a leading "---" or a code
 // fence is not a title), heading marks removed, cut at the first sentence end (". ", " — ", "; ") that leaves at least
 // 12 characters. At most 100 characters, never splitting a character.
@@ -292,18 +291,18 @@ export const PROMPTS = [
   { kind: 'trust', re: /^(?:do you trust\b|is this a project you\b|quick safety check\b|yes, i trust this folder\b)|\btrust (?:the files in )?this (?:folder|directory)\??$/i },
   { kind: 'login', re: /^(?:cloud sessions need a claude\.ai sign-in\b|cloud sessions aren'?t available with this console sign-in\b|unable to get organization uuid\b|not logged in\b|you are not logged in\b|please (?:run )?\/?log ?in\b|please sign in\b|select login method\b|choose (?:a )?login method\b|paste (?:the )?code here\b|browser didn'?t open\b|opening browser to sign in\b|invalid api key\b|oauth token has expired\b|run \/login\b|(?:sign|log) in (?:to|with)\b|\d\.\s*(?:claude account with subscription|anthropic console account)\b)/i },
   { kind: 'codemode', re: /^[❯>]?\s*(?:no, start without it\b|yes, turn on code mode\b)/i },
-  // claude's first-run setup on a config folder that never ran claude (seen for real: "Choose the text style that looks best").
+  // claude's first-run setup on a config folder that never ran claude ("Choose the text style that looks best").
   { kind: 'setup', re: /^choose the text style\b/i },
   { kind: 'confirm', re: /(?:\(y\/n\)|\[y\/n\]|\(yes\/no\)|\[yes\/no\])\s*[:?]?$/i },
   { kind: 'picker', re: /^(?:select|choose|pick) (?:an? |the )?(?:environment|repository|repo|organization|account|region)\b|\benter to (?:select|confirm)\b.*\besc\b|\bto navigate\b.*\besc\b/i },
 ];
 
 // The same prompts with every space removed: a terminal UI may place words with cursor moves the cleanup cannot turn
-// back into spaces (seen for real on Windows: "Quicksafetycheck:Isthisaproject..."). Anchored like PROMPTS.
+// back into spaces (e.g. on Windows: "Quicksafetycheck:Isthisaproject..."). Anchored like PROMPTS.
 export const PROMPTS_NOSPACE = [
   { kind: 'trust', re: /^(?:doyoutrust|isthisaprojectyou|quicksafetycheck|yes,itrustthisfolder)/i },
   { kind: 'login', re: /^(?:cloudsessionsneedaclaude\.aisign-in|notloggedin|youarenotloggedin|please(?:run)?\/?login|pleasesignin|selectloginmethod|choose(?:a)?loginmethod|pastethecodehere|invalidapikey|oauthtokenhasexpired|run\/login)/i },
-  // Code Mode's first-run question, seen for real as "❯No, start without itYes, turn on Code Mode".
+  // Code Mode's first-run question, as "❯No, start without itYes, turn on Code Mode".
   { kind: 'codemode', re: /^[❯>]?(?:no,startwithoutit|yes,turnoncodemode)/i },
   { kind: 'setup', re: /^choosethetextstyle/i },
   { kind: 'picker', re: /^(?:select|choose|pick)(?:an?|the)?(?:environment|repository|repo|organization|account|region)|entertoconfirm.*esc/i },
@@ -386,7 +385,7 @@ function lookupAll(name, env, platform, exists) {
 
 // Where claude is and how to start it: { prefix: [exe, ...fixed args] } or { error }.
 // - CLOUD_PILOT_CLAUDE_BIN (a path, or a name looked up on PATH) overrides the lookup of "claude" on PATH.
-// - A .js/.mjs/.cjs file is run with Node (a stand-in claude for tests).
+// - A .js/.mjs/.cjs file is run with Node (a stand-in claude).
 // - On Windows a claude.cmd shim would pass the brief through cmd.exe, which parses quotes and % signs: use a real
 //   claude.exe from any PATH folder, else the native claude.exe inside the npm package next to a claude.cmd shim, else
 //   ask for one.

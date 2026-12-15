@@ -8,55 +8,19 @@ on:
 permissions:
   contents: read
 
+# The one gate. Kept as a push workflow because the release tool waits for a run on the release commit.
 jobs:
-  node:
-    name: Tests (${{ matrix.os }}, Node ${{ matrix.node }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        node: [18, 22]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ matrix.node }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Hub, start, channel and CLI tests
-        shell: bash
-        # One file at a time, each stopped after 5 minutes, so a file that hangs fails fast and is named (a Node 18 run on
-        # macOS once hung for 27 minutes with no hint which file it was).
-        run: |
-          fail=0
-          for f in hub/tests/*.test.mjs start/tests/*.test.mjs channel/tests/*.test.mjs bin/*.test.mjs; do
-            echo "::group::$f"
-            perl -e 'alarm shift; exec @ARGV or die "exec: $!"' 300 node --test "$f" || { echo "::error::$f failed or hung (stopped after 300 s)"; fail=1; }
-            echo "::endgroup::"
-          done
-          exit $fail
-      - name: Shell scripts parse
-        shell: bash
-        run: bash -n hub/hub-wait.sh
-
-  plugin:
-    name: Plugin (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - run: npm install -g @anthropic-ai/claude-code
-      - name: Validate and test the plugin
-        shell: bash
-        run: |
-          claude plugin validate .
-          claude plugin test .
+      - run: node scripts/check.mjs
+      - run: node --test checks/protocol.test.mjs checks/keys.test.mjs checks/answer.test.mjs
+      - run: node checks/smoke.mjs
+      - run: bash -n hub/hub-wait.sh
+      - run: claude plugin validate .

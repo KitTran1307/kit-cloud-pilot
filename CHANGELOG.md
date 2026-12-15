@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.17.0
+
+- **Cloud news reaches only the session that started the cloud session.** When that local session closed, was
+  `/clear`ed or looked busy, its cloud sessions were handed to whichever other Claude session was open on the same
+  repository, so unrelated sessions were woken about work they never started (one cloud session passed through nine
+  local sessions in a day). Now a session's own cloud sessions stay with it: while it is closed or not reading, their
+  news waits and you get a desktop notification; resuming that session delivers it. Run `cloud-pilot track --repo
+  <owner/name> --branch claude/<slug>` in another session to hand one over on purpose (its waiting news moves too).
+  Only a repo watch, and branches it found that nobody claimed, still pass to another open session.
+- Handing a repo watch to another session no longer moves the old session's other queued news with it.
+
+## 1.16.0
+
+- **`cloud-pilot race`: run 2 or 3 cloud sessions on one hard task and keep the first verified fix.** `race` starts the
+  sessions on the same brief (each with its own variation line), `race check` shows which ones claim a verified fix,
+  `race settle --winner` stops the others, `race abort` stops all of them, and `race status` lists races. `race
+  --transfer-from` hands a stuck task to a fresh session together with what its predecessor found. You merge the winner
+  yourself; workers never merge. See [start/README.md](start/README.md).
+- The cloud-pilot skill drops two lines the model follows anyway (a second review step for hard work, a warning about silent watches). No behaviour change.
+
 ## 1.15.0
 
 - **An answer keeps working while the cloud session keeps working.** An answer used to count only for the exact commit

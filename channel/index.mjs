@@ -32,7 +32,7 @@ export const HELP = [
   'Run a command with --help for details. Settings: CLOUD_PILOT_KEY_DIR, CLOUD_PILOT_PRIVATE_KEY, CLOUD_PILOT_ASK_AUTHORS.',
 ].join('\n');
 
-// Runs one command line. deps: env, out, errOut, and for tests api, now, sleep, account, loadPrivateKey, loadPublicKey.
+// Runs one command line. deps: env, out, errOut, and api, now, sleep, account, loadPrivateKey, loadPublicKey.
 // Returns the exit code: 0 ok, 1 bad usage or refused, 2 error, 3 timeout, 4 refused_agent_config (the last three from `wait`).
 export async function main(argv, deps = {}) {
   const env = deps.env ?? process.env;

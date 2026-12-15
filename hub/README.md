@@ -100,11 +100,15 @@ sets in its tool shells. `track`, `watch` and `wait` start the hub when it is no
   session about a branch nobody there asked for. Questions are the exception: a question on any branch the session's
   watch found is taken too, since a cloud session that asks waits on someone. Tracks a session took over
   (`handed_over`) count as its own.
-- Routing: the session that registered a track gets its events while it lives; when it is gone, another live session
-  waiting on the same repo and account takes the track over; with nobody left, events are kept and a desktop
-  notification is shown for urgent ones, at most once an hour per track (a question is always shown). A session whose
-  process still runs but that has left an urgent event unread for 15 min (no waiter and no kit-cloud, a `claude -p`, a
-  reused process id) counts as gone the same way.
+- Routing (1.17.0): a cloud session's events go only to the local session that started it (or tracked or claimed its
+  branch), never to other sessions open on the same repo. While that session is gone (closed, `/clear`, its process
+  now runs another session) or not reading (an urgent event unread for 15 min), its events wait in its queue and a
+  desktop notification is shown for urgent ones, at most once an hour per track (a question is always shown).
+  Resuming that session (`claude --resume`, same session id) delivers them; to move a track to another session on
+  purpose, run `cloud-pilot track --repo <owner/name> --branch claude/<slug>` there: it takes the track and its queued
+  events. Only a repo watch, and a branch it found that no session claimed, pass to another live session on the same
+  repo (a waiter first, then a session whose watch is live, same account preferred), and only that track's queued
+  events move with it.
 - Sends (`answer`'s notice, auto-handling, `nudge`) run `claude --cloud` as the account that started the session:
   its recorded config folder, or for the account `default` no `CLAUDE_CONFIG_DIR` at all (the desktop app's own
   sign-in). When that account answers "Session not found" or its login has expired, the other accounts the tracks
@@ -156,11 +160,5 @@ where none is available they are skipped. `hub-wait.sh` needs bash (Git Bash on 
 `powershell.exe`, `osascript` and `notify-send` by the full path it finds on `PATH` (empty, relative and current-folder
 entries skipped) and from the home folder, never from the folder of a checkout: on Windows a `gh.exe` or `git.exe` in a
 repository root is never run. The daemon itself runs from the home folder.
-
-## Tests
-
-```
-node --test tests/*.test.mjs
-```
 
 The older `KIT_HUB_*` names (kit-cloud 1.x) still work when the `CLOUD_PILOT_*` name is unset.

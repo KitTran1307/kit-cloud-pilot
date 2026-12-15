@@ -1,8 +1,8 @@
 // `cloud-pilot nudge`: tell a tracked cloud session something now (`claude -p "<text>" --cloud <session_id>`).
 // Prints exactly one JSON line: { sent, session_url?, reason? }. Exit 0 even when nothing was sent (the reason says why);
 // exit 1 only for bad arguments. The text is the default below or the person's own --text, never text from GitHub.
-import { paths, hubDir, readJson } from './lib/store.mjs';
-import { locateSession, sessionOfTrack, sendToSession, alternatesOf } from './lib/send.mjs';
+import { readTracked } from './lib/store.mjs';
+import { locateSession, sessionOfTrack, sendToSession, alternatesOf, defaultApi } from './lib/send.mjs';
 
 export const DEFAULT_TEXT = 'Status check from your local session: if your task is not finished, continue it; push work in progress; if you are blocked, ask on the PR.';
 const MAX_TEXT = 2000;
@@ -31,12 +31,7 @@ function parse(argv) {
   return { id: o.id, repo: o.repo, pr: o.pr === undefined ? undefined : Number(o.pr), text: o.text ?? DEFAULT_TEXT };
 }
 
-async function defaultApi(path) {
-  // Loaded only when a PR has to be read: the channel module is large and needs gh.
-  return (await import('../channel/cloud/channel.mjs')).ghApi(path);
-}
-
-// deps (for tests): env, out (a line printer), api (reads a PR), tracked (the tracks), run, claude (see send.mjs).
+// deps: env, out (a line printer), api (reads a PR), tracked (the tracks), run, claude (see send.mjs).
 export async function runNudge(argv, deps = {}) {
   const { env = process.env, out = (s) => console.log(s), api = defaultApi, run, claude } = deps;
   if (argv.includes('--help') || argv.includes('-h')) { out(USAGE_LINE); return 0; }
@@ -47,9 +42,7 @@ export async function runNudge(argv, deps = {}) {
     return 1;
   }
   let list = deps.tracked;
-  if (list === undefined) {
-    try { list = readJson(paths(hubDir(env)).tracked, []); } catch { list = []; }
-  }
+  if (list === undefined) list = readTracked(env);
   if (!Array.isArray(list)) list = [];
 
   let found = null;

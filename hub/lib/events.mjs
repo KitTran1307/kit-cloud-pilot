@@ -16,14 +16,14 @@ export const FRESH_MS = 15 * 60_000; // a track with no branch counts as working
 export const NO_PUSH_MS = 20 * 60_000;
 // An open PR ready to merge (not a draft, no conflict, CI passed or none, no question waiting) that nothing has touched
 // this long: the cloud session merges its own PR at its end, so it ended without merging (its merge was refused or it
-// stopped "blocked"). Told once per head, urgently, to the session that started it (2026-12-02: PTH #76 sat 28 min).
+// stopped "blocked"). Told once per head, urgently, to the session that started it.
 export const READY_QUIET_MS = 10 * 60_000;
 // GitHub mergeable_state words that let a PR merge now; 'unknown' (still computing) waits for the next poll.
 const MERGEABLE = new Set(['clean', 'has_hooks']);
 // A PR status line that needs the person: English words, or the protocol's original Vietnamese ones.
 const URGENT_TEXT = /WAITING FOR YOU|BLOCKED|CH\u1edc B\u1ea0N|K\u1eb8T/;
 // A PR status line (the body's first line) saying the session finished: ready-to-merge needs no quiet stretch then.
-// Anchored to a separator ("DONE:", "XONG —"): "Done-ish" or "done, but still pushing" is not it (review 2026-12-02).
+// Anchored to a separator ("DONE:", "XONG —"): "Done-ish" or "done, but still pushing" is not it.
 const DONE_TEXT = /^\W*(DONE|XONG)\s*(?::|\u2013|\u2014|-(?=\s))/i;
 // PR text is compared in NFC: a "KẸT" typed in decomposed form (NFD) is the same word.
 const nfc = (s) => String(s ?? '').normalize('NFC');
@@ -31,7 +31,7 @@ const nfc = (s) => String(s ?? '').normalize('NFC');
 // The question events. A question waits on someone, so it is never held back the way other news may be.
 export const ASK_KINDS = new Set(['question', 'question_stale', 'question_unanswerable', 'question_waiting']);
 
-// News that needs nobody to act (2026-12-04, measured on 312 wakes: 42% ended with "nothing to do"): a PR opened, a
+// News that needs nobody to act: a PR opened, a
 // conflict or CI failure solved, a branch gone, and a conflict or failed CI the hub already sent back to the cloud
 // session itself (autofix). It never wakes a session by itself, never toasts and never makes a session count as deaf;
 // it stays queued and rides along with the next event that does need someone.
@@ -73,7 +73,7 @@ const askContext = (pr) => ({
 // new answer.
 function askEvents(track, pr, memo, nowMs) {
   const out = [];
-  const seen = new Set((memo.asks ?? []).map((k) => (typeof k === 'number' ? `${k}:o` : k))); // older memos held bare ids
+  const seen = new Set((memo.asks ?? []).map((k) => (typeof k === 'number' ? `${k}:o` : k))); // bare numeric ids are legacy memo entries
   for (const a of pr.asks ?? []) {
     const key = `${a.commentId}:${a.edited ? 'e' : 'o'}`;
     if (seen.has(key)) continue;
@@ -105,10 +105,9 @@ function askEvents(track, pr, memo, nowMs) {
   return out;
 }
 
-// The PR with only the asks that still wait (1.14.0, 2026-12-02: PTH #81 read "asking" for hours after the session had
-// its answer). An ask is handled when the local session sent the cloud session a follow-up after it was asked
+// The PR with only the asks that still wait (so a PR does not read "asking" after the session got its answer). An ask is handled when the local session sent the cloud session a follow-up after it was asked
 // (`cloud-pilot nudge`: track.handledMs), or, for an ask whose answer is for an older commit, when the session pushed
-// again after that was told. Since 1.15.0 a session keeps pushing while it waits, but never rewrites its branch (cloud
+// again after that was told. A session keeps pushing while it waits, but never rewrites its branch (cloud
 // policy), and an answer stays good for commits built on the answered one: an ask is stale only after a rebase or
 // force-push, which a waiting session does not do, so a session that rebased and pushes on went on.
 function openAsks(pr, memo, track) {
@@ -126,8 +125,7 @@ function openAsks(pr, memo, track) {
 
 function ciEvent(track, pr, memo) {
   const key = `${pr.headSha}:${pr.ci}`;
-  // A failure reported before now passes: the PR is ready again. Without this the session that was told of the failure
-  // heard nothing more until "stalled" an hour later (2026-12-01). Once per failure reported.
+  // A reported failure that now passes means the PR is ready again; told once per failure.
   if (pr.state === 'open' && pr.ci === 'success' && memo.ciFailed) {
     delete memo.ciFailed;
     memo.ci = key;
@@ -171,8 +169,7 @@ function readyEvent(track, pr, memo, idle, nowMs) {
 }
 
 // The session's status line (the PR body's first line) turned to one that needs someone (KẸT / BLOCKED / WAITING FOR YOU):
-// told at once, urgently, once per wording. 2026-12-02: a cloud session's own merge was refused (PTH #76, #78) and it sat
-// quiet; the local session heard of it only from "stalled", an hour later.
+// told at once, urgently, once per wording. Otherwise a refused merge stays quiet until "stalled".
 function statusEvent(track, pr, memo) {
   const flag = pr.flag ?? '';
   if (pr.state !== 'open' || flag === (memo.flag ?? '')) return [];
@@ -183,8 +180,7 @@ function statusEvent(track, pr, memo) {
 }
 
 // A conflict or failed CI the hub sent back to the cloud session (autofix) is news that needs nobody (isInfoEvent), but
-// "sent" only means the notice was dispatched: the send may fail later, or the session may not act on it. Review
-// 2026-12-04: so when the same state still holds on the same PR head AUTOFIX_GRACE_MS after the notice
+// "sent" only means the notice was dispatched: the send may fail later, or the session may not act on it. So when the same state still holds on the same PR head AUTOFIX_GRACE_MS after the notice
 // (memo.autofixWatch, written by the hub when it sends one), it is told once more, urgently and as not handled.
 export const AUTOFIX_GRACE_MS = 30 * 60_000;
 const AUTOFIX_STALE_REASON = 'still the same 30 min after the notice';
@@ -217,7 +213,7 @@ function autofixFollowUp(track, pr, memo, nowMs) {
 // GitHub: it is passed on only in the shape of a plain branch name.
 function conflictEvent(track, pr, memo) {
   // Resolved: a reported conflict is gone (any merge state GitHub knows other than dirty). Told once, so the session
-  // that heard "conflict" knows the PR can be merged again (2026-12-01: a PR sat mergeable and unheard for half an hour). A conflict
+  // that heard "conflict" knows the PR can be merged again. A conflict
   // that comes back, even on the same head, is new.
   const known = typeof pr.mergeState === 'string' && pr.mergeState !== '' && pr.mergeState !== 'unknown';
   if (memo.conflict && pr.state === 'open' && known && pr.mergeState !== 'dirty') {
@@ -248,10 +244,10 @@ function branchTrack(track, now, nowMs) {
   let active = true;
   let view;
   // A draft PR is still the cloud's work in progress: the status views show it, but it wakes nobody until it is marked
-  // ready (2026-12-02: a draft with no CI woke the local session for nothing). A draft merged or closed as it is still
+  // ready. A draft merged or closed as it is still
   // reports merged / closed below.
   // memo.pr is kept for every PR (send/nudge find the session behind a PR by it); memo.prTold is the PR pr-opened was told
-  // for (null: not yet). A memo from before 1.13.0 has no prTold: its memo.pr was told.
+  // for (null: not yet). A memo with no prTold: its memo.pr was told.
   if (pr && memo.pr !== pr.number) { memo.pr = pr.number; memo.prTold = memo.prTold ?? null; }
   const told = memo.prTold === undefined ? memo.pr : memo.prTold;
   if (pr && told !== pr.number && !(pr.draft && pr.state === 'open')) {

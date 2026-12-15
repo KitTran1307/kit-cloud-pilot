@@ -112,7 +112,7 @@ export async function postNtfy(ev, { env = process.env, fetch = globalThis.fetch
   }
 }
 
-/** Alert for every event whose kind the person asked for. Resolves when the ntfy posts are done (tests await it). */
+/** Alert for every event whose kind the person asked for. Resolves when the ntfy posts are done. */
 export async function alertEvents(events, { env = process.env, log, spawn, fetch } = {}) {
   try {
     const cmd = setting('NOTIFY_CMD', env);

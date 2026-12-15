@@ -58,7 +58,7 @@ export const stripHidden = (text) => String(text).replace(HIDDEN_RE, '');
 // "🤖 Generated with [Claude Code](...)"), at the very end only.
 const FOOTER_RE = /\s*(?:\n[ \t]*-{3,}[ \t]*)?\n[ \t]*[_*]?(?:\u{1F916}[ \t]*)?Generated (?:by|with) \[Claude Code\]\([^)\n]*\)[_*]?\s*$/u;
 
-// A question as shown in events and listings (2026-12-04: questions read with the attribution footer at their end):
+// A question as shown in events and listings:
 // stripHidden, and that footer removed when something is left. Display only: the hash (question_sha256) is always of
 // the raw text, and nothing compares this one.
 export function displayQuestion(text) {
@@ -188,7 +188,7 @@ export function hasValidAnswer(comments, ask, ctx) {
 // The newest ask (by authors, if given) when it has properly signed answers and none of them is for `headSha`, the PR
 // head now. [{ ...ask, answeredHead, answeredHeads }] (answeredHead: the head of the newest answer; answeredHeads: every
 // distinct answered head, newest first), else []. The cloud side also accepts an answer for an earlier commit the head
-// is built on (1.15.0): the caller drops an ask whose answered head the current head descends from (poll.mjs). Only the newest ask counts: a
+// is built on: the caller drops an ask whose answered head the current head descends from (poll.mjs). Only the newest ask counts: a
 // session asks one thing at a time, so an older ask was already read (a session that moved on to a later ask, or to
 // more commits, is not waiting for it). An unknown or malformed head never makes an answer stale.
 export function staleQuestions(comments, { repo, pr, publicKey, nowMs, headSha, authors }) {

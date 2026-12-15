@@ -456,8 +456,7 @@ export async function descendsFrom(api, repo, base, head) {
   return status === 'ahead' || status === 'identical';
 }
 
-// 2026-12-04: an answer bound to the exact head went stale at the session's next push (one question was answered three
-// times), and a session that waits is told to keep working. So when no answer is for the current head, the newest
+// An answer bound to the exact head goes stale at the session's next push, and a session that waits is told to keep working. So when no answer is for the current head, the newest
 // verified answer given for an earlier commit that the current head is built on counts, with every other check
 // unchanged (signature, repo, PR, id, ask comment, question hash, authority, expiry; the agent-config check runs at the
 // current head before this). One compare per answered head; `known` (optional Map) keeps the results already known for

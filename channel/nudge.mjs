@@ -4,7 +4,7 @@
 // a new turn there. The message carries no answer and no authority: it only says to run the channel's own `wait`,
 // which accepts nothing but the signed answer. Off with CLOUD_PILOT_NUDGE=0. Never fails the answer: every problem
 // comes back as { sent: false, reason }.
-import { paths, hubDir, readJson } from '../hub/lib/store.mjs';
+import { readTracked } from '../hub/lib/store.mjs';
 import { setting } from '../hub/lib/config.mjs';
 import { NUDGE_TIMEOUT_MS, sessionIdOf, findSession, sessionFromBody, locateSession, sendToSession, alternatesOf } from '../hub/lib/send.mjs';
 
@@ -28,9 +28,7 @@ export async function nudge({ repo, pr, id }, {
 } = {}) {
   if (setting('NUDGE', env) === '0') return { sent: false, reason: 'off (CLOUD_PILOT_NUDGE=0)' };
   let list = tracked;
-  if (list === undefined) {
-    try { list = readJson(paths(hubDir(env)).tracked, []); } catch { list = []; }
-  }
+  if (list === undefined) list = readTracked(env);
   const found = await locateSession(list, { repo, pr }, api);
   const notice = nudgeText({ repo, pr, id });
   if (!found) return { sent: false, notice, reason: 'no tracked cloud session for this PR (tell it yourself: claude -p "<message>" --cloud <session_id>)' };

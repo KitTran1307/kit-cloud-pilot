@@ -66,6 +66,7 @@ cloud-pilot wait                                         # in the background: re
 | `status [--json]`, `untrack --id`, `stop`, `doctor` | What is tracked; stop tracking; stop the hub; check the machine |
 | `channel setup <repo> --write`, `channel keygen` | Let a repo's cloud sessions ask you questions ([channel/README.md](channel/README.md)) |
 | `nudge --id <trackId>` or `--repo o/n --pr N` `[--text]` | Send a message to a tracked cloud session now (default: a status check); prints `{sent, session_url, reason}` |
+| `race --brief-file <f> [--n 2..3]`, `race check/abort/status --race <id>`, `race settle --race <id> --winner <n>`, `race --transfer-from <id>` | Run 2 or 3 sessions on one hard task and keep the first verified fix, or hand a stuck task to a fresh session ([start/README.md](start/README.md#racing-and-transfer)) |
 | `questions --repo --pr [--all]` | List a PR's open questions with the `question_sha256` that `answer` needs |
 | `answer --repo --pr --id --question-sha256 --answer` | Answer a question with a signed comment, then tell the session that asked to read it |
 
@@ -140,8 +141,8 @@ problems: [SECURITY.md](SECURITY.md), not a public issue.
 ## Development
 
 ```
-node --test hub/tests/*.test.mjs start/tests/*.test.mjs channel/tests/*.test.mjs bin/*.test.mjs
-claude plugin test .
+npm install   # dev only; typecheck also needs .claude-plugin/types (git-ignored)
+npm run check
 ```
 
 ## License

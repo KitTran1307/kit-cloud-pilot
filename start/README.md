@@ -40,8 +40,7 @@ The data folder is `CLOUD_PILOT_DIR`, default `~/.claude/cloud-pilot`. A Python 
 is, with no venv.
 
 The installed `pywinpty` is pinned to `pywinpty==3.1.2` (`PYWINPTY_SPEC` in `runner.mjs`), the release the terminal helper
-was tested with. To move to a newer one: install it in a scratch venv, run
-`CLOUD_PILOT_PYTHON=<that venv>\Scripts\python.exe node --test start/tests/pty.test.mjs` until it passes, then change
+was tried with. To move to a newer one: try it in a scratch venv (`CLOUD_PILOT_PYTHON=<that venv>\Scripts\python.exe`), then change
 `PYWINPTY_SPEC` and the version above. Only one process sets up the venv at a time (`venv.lock` in the data folder, taken
 over once nobody has touched it for 15 minutes).
 
@@ -84,6 +83,26 @@ Use from Node:
 import { main } from './start/index.mjs';
 const exitCode = await main(['--cwd', repo, '--brief-file', file]); // prints one JSON line, resolves to 0 or 1
 ```
+
+### Racing and transfer
+
+`cloud-pilot race` is for a task that already resisted two fixes. It starts 2 or 3 sessions on the same brief, each on its
+own branch `claude/<slug>-w<i>` with its own variation line (`--variation`, repeatable). A worker that has verified a fix
+puts `DONE: verified - <checks and result>` as the first line of its PR body; it never merges.
+
+```
+cloud-pilot race --brief-file brief.md --n 3
+cloud-pilot race check --race <id> [--settle]      # which workers claim a fix; --settle ends the others on the first claim
+cloud-pilot race settle --race <id> --winner <n>   # ends every other worker
+cloud-pilot race abort --race <id> [--reason "..."] # no winner: ends every running worker
+cloud-pilot race status [--race <id>]
+cloud-pilot race --transfer-from <trackId|session_id> [--findings-file f] [--cwd <repo>] [--keep-predecessor] [--brief-file f]
+```
+
+A cloud session cannot be killed from outside, so "end" is a message telling it to stop and close its PR, plus untracking
+it in the hub. `--transfer-from` starts the new session in the current repo (use `--cwd <repo>` for another) and by default
+ends the old session; add `--keep-predecessor` to leave it running. If the old session kept no brief, pass `--brief-file`
+or `--brief`. It refuses at once on a local-only account (`CLOUD_PILOT_LOCAL_ONLY`).
 
 ### The brief
 
@@ -158,7 +177,7 @@ Environment variables (the older `KIT_HUB_<NAME>` spelling is read when `CLOUD_P
 
 | Variable | Meaning |
 |---|---|
-| `CLOUD_PILOT_CLAUDE_BIN` | The `claude` executable to run: a full path, or a name looked up on `PATH`. A `.js`, `.mjs` or `.cjs` file is run with Node (that is how the tests use a stand-in). |
+| `CLOUD_PILOT_CLAUDE_BIN` | The `claude` executable to run: a full path, or a name looked up on `PATH`. A `.js`, `.mjs` or `.cjs` file is run with Node. |
 | `CLOUD_PILOT_LOCAL_ONLY` | Comma-separated account names that must never start cloud sessions, for example `work,client`. Matching ignores case. |
 | `CLOUD_PILOT_PERMISSION_MODE` | Permission mode for new sessions when `--permission-mode` is not given: `auto`, `acceptEdits` or `plan`. It is passed as `claude --permission-mode <m> --cloud`. `bypassPermissions` and `dontAsk` are refused: cloud sessions do not offer them and would drop them silently. |
 | `CLOUD_PILOT_MODEL` | Lead model for new sessions when `--model` is not given: an alias (`sonnet`, `haiku`) or a full model name. Passed as `claude --model <m> --cloud`, which sends it with the new session. Unset: the model this `claude` would start with (the account default). |
@@ -207,16 +226,3 @@ helper, standard library plus `pywinpty` on Windows).
   their settings) the session starts with the account's defaults.
 - One start at a time per call; run several calls for several sessions. Windows first-use setup is serialized by a lock.
 - Follow-up messages to a running session need no wrapper: `claude -p "message" --cloud <session_id>`.
-
-## Tests
-
-```
-node --test start/tests/*.test.mjs
-```
-
-No network, no real `claude`: a fake `claude` (`tests/fixtures/fake-claude.mjs`) stands in through
-`CLOUD_PILOT_CLAUDE_BIN`, and the hub runs against a temporary `CLOUD_PILOT_DIR` with its daemon launch stubbed out.
-`tests/conpty.test.mjs` runs the real `conpty.ps1` on Windows (skipped elsewhere, with the reason). The terminal tests (`tests/pty.test.mjs`) run the real `pty_run.py`. On macOS and Linux they need only Python 3. On
-Windows they run when the Python found has `pywinpty` (for example
-`CLOUD_PILOT_PYTHON=<venv>\Scripts\python.exe node --test start/tests/pty.test.mjs`) and are skipped, with the reason,
-otherwise. Everything else runs on every system.

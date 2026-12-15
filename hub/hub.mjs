@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The cloud-pilot hub (formerly KIT Hub): one process watches every Claude Code cloud session (desktop app and CLI, every account) on GitHub and
+// The cloud-pilot hub: one process watches every Claude Code cloud session (desktop app and CLI, every account) on GitHub and
 // wakes the local session that owns it. Node built-ins and the gh CLI only.
 //
 //   node hub.mjs track --repo owner/name [--branch claude/slug] [--url <session url>] [--title <text>] [--ask-authors a,b]
@@ -23,7 +23,7 @@ import { paths, readJson, writeJson, listJson, remove, log, withLock, isAlive } 
 import { makeApi, makeTokenFor } from './lib/gh.mjs';
 import { snapshot } from './lib/poll.mjs';
 import { trackEvents, trackTitle, askReminder, isInfoEvent, ASK_KINDS } from './lib/events.mjs';
-import { route, watchersOf } from './lib/route.mjs';
+import { inheritable, route, watchersOf } from './lib/route.mjs';
 import { sessionOfPid } from './lib/sessions.mjs';
 import { toast } from './lib/notify.mjs';
 import { alertEvents } from './lib/alerts.mjs';
@@ -46,7 +46,7 @@ export function nextInterval(tracked, nowMs) {
     || t.view.ci === 'pending' || t.view.state === 'question'));
   return busy ? POLL_MS : SLOW_POLL_MS;
 }
-export const IDLE_MS = Number(setting('IDLE_MS')) || 15 * 60_000; // env override for tests only
+export const IDLE_MS = Number(setting('IDLE_MS')) || 15 * 60_000; // env override
 const TICK_MS = 5000;
 const KEEP_FINISHED_MS = 7 * 24 * 3600_000;
 const VIEW_FINISHED_MS = 24 * 3600_000;
@@ -142,6 +142,8 @@ export function addTrack(p, spec, owner, nowMs = Date.now(), env = process.env) 
       && (spec.kind === 'repo' ? Boolean(t.discover) === Boolean(spec.discover) && (!spec.discover || (t.owner?.account ?? '') === (owner?.account ?? ''))
         : (spec.branch ? t.branch === spec.branch : t.url && t.url === spec.url)));
     if (same) {
+      // Tracked again from another session: it takes the track over, with what was queued for it.
+      if (same.owner?.sessionId && owner?.sessionId && same.owner.sessionId !== owner.sessionId) moveTrackEvents(p, same.id, same.owner.sessionId, owner.sessionId);
       Object.assign(same, { owner, ...(same.discoveredBy ? {} : prefs), url: spec.url || same.url, title: spec.title || same.title, releaseTree: spec.releaseTree || same.releaseTree, askAuthors: spec.askAuthors ?? same.askAuthors });
       if (same.discoveredBy && spec.title && !spec.discoveredBy) same.localTitle = true; // a title the local session gave: shown as it is
       // A branch the watch found first, then tracked by hand: this session asked for it, so its events are its own (take,
@@ -250,16 +252,18 @@ export function enqueue(p, sessionId, events) {
   writeJson(file, kept);
 }
 
-// Call inside withLock: an heir takes over what was queued for the dead (or deaf) owner. With nowMs the events count
-// as arrived now: the heir is not judged deaf for what its predecessor left unread (ownerDeaf reads `at`).
-export function moveQueue(p, fromSession, toSession, nowMs) {
-  if (!fromSession || fromSession === toSession) return 0;
+// Call inside withLock: an heir takes over what was queued for one track of the dead (or deaf) owner; the owner's other
+// tracks keep theirs. With nowMs the events count as arrived now: the heir is not judged deaf for what its predecessor
+// left unread (ownerDeaf reads `at`).
+export function moveQueue(p, fromSession, toSession, nowMs, trackId) {
+  if (!fromSession || !toSession || fromSession === toSession || !trackId) return 0;
   const from = queueFile(p, fromSession);
   const old = readJson(from, [], { cache: true });
-  if (!old.length) return 0;
-  enqueue(p, toSession, old.map((e) => ({ ...e, handed_over: true, ...(Number.isFinite(nowMs) ? { at: nowMs } : {}) })));
-  writeJson(from, []);
-  return old.length;
+  const mine = old.filter((e) => e?.trackId === trackId);
+  if (!mine.length) return 0;
+  writeJson(from, old.filter((e) => e?.trackId !== trackId));
+  enqueue(p, toSession, mine.map((e) => ({ ...e, handed_over: true, ...(Number.isFinite(nowMs) ? { at: nowMs } : {}) })));
+  return mine.length;
 }
 
 // When a batch of queued events is due: null (nothing that needs anyone: empty, or only news that needs nobody, which
@@ -288,8 +292,7 @@ export function peekQueue(p, sessionId, { nowMs = Date.now(), settleMs = 60_000 
 // For a plugin that hands the events to its own session (kit-cloud): what peekQueue would report, but only for tracks
 // this session registered itself. Events of branches a repo watch found on its own stay queued for a waiter that asks
 // for them (hub-wait), so a session is never woken about cloud work it did not start. Questions are the exception: a
-// cloud session that asks waits on someone, so the session watching its repository hears it, started there or not
-// (2026-11-26: a question on a branch a watch found sat unread for 28 hours).
+// cloud session that asks waits on someone, so the session watching its repository hears it, started there or not.
 export function takeOwn(p, sessionId, { nowMs = Date.now(), settleMs = 60_000 } = {}) {
   return withLock(p, () => {
     const file = queueFile(p, sessionId);
@@ -488,7 +491,9 @@ function deliver(p, t, events, waiters, { nowMs, aliveFn, notify, alert, env, se
       t.lastToastMs = nowMs;
       const first = ask ?? wake.find((e) => e.urgent) ?? wake[0];
       const why = deaf ? 'its local session is not reading cloud news' : 'its local session has ended';
-      notify('cloud-pilot', `${t.repo} ${t.branch || ''}: ${toastWhat(first)}${events.length > 1 ? ` (+${events.length - 1})` : ''} - ${why}; open Claude to handle it`);
+      const sid = String(t.owner?.sessionId ?? '');
+      const todo = inheritable(t) || !sid ? 'open Claude to handle it' : `resume that Claude session (${sid.slice(0, 8)}) to handle it`;
+      notify('cloud-pilot', `${t.repo} ${t.branch || ''}: ${toastWhat(first)}${events.length > 1 ? ` (+${events.length - 1})` : ''} - ${why}; ${todo}`);
     }
   } else {
     delete t.orphanedSinceMs;
@@ -502,7 +507,7 @@ function handOver(p, t, newOwner, nowMs) {
   const handed = newOwner.sessionId !== t.owner?.sessionId;
   if (handed) {
     log(p, `track ${t.id} handed from ${t.owner?.sessionId} to ${newOwner.sessionId}`);
-    moveQueue(p, t.owner?.sessionId, newOwner.sessionId, nowMs);
+    moveQueue(p, t.owner?.sessionId, newOwner.sessionId, nowMs, t.id);
   }
   t.owner = newOwner;
   return handed;
@@ -510,7 +515,7 @@ function handOver(p, t, newOwner, nowMs) {
 
 // Call inside withLock, on a poll with no news for the track: an owner that ended (or stopped reading, or whose process
 // now runs another session) still hands the track and its queue to whoever listens, so nothing waits on a closed
-// session until the next event (2026-11-29: a PR and 20 events sat two days with a session that had ended). A watch
+// session until the next event. A watch
 // handed to a session that already watches the repository is closed instead: one watch per session is enough.
 function settleOwner(p, t, list, waiters, { nowMs, aliveFn, sessionOf }) {
   const dest = route(t, waiters, aliveFn, { deaf: ownerDeaf(p, t, nowMs), sessionOf });
@@ -528,7 +533,7 @@ function settleOwner(p, t, list, waiters, { nowMs, aliveFn, sessionOf }) {
 
 const toastWhat = (e) => (e.kind === 'question_waiting' ? `a question has waited ${e.waiting_min} min for an answer${e.pr ? ` (PR #${e.pr})` : ''}` : e.kind);
 
-// One poll of every repo with active tracks. Injected for tests: api, publicKey, nowMs, notify, aliveFn, cleanup, env,
+// One poll of every repo with active tracks. Injectable: api, publicKey, nowMs, notify, aliveFn, cleanup, env,
 // alert (phone alerts), autofix (tell the session to fix its failed CI or conflict).
 export function pollOnce(p, {
   api, publicKey = null, nowMs = Date.now(), notify = toast, aliveFn = isAlive, cleanup, env = process.env, alert = alertEvents, autofix = startAutofix,
@@ -734,8 +739,7 @@ export function discover(p, repo, tracks, prev, now, nowMs = Date.now()) {
   return added;
 }
 
-// A cloud session may push more than the branch it was started on (2026-12-01: a session started for one
-// claude/* branch also pushed a second one and opened its PR there). Claude Code ends each PR body with the
+// A cloud session may push more than the branch it was started on (it may push a second claude/* branch and open its PR there). Claude Code ends each PR body with the
 // link of the session that wrote it; a track whose own session link has the same id is that branch's parent. Only the
 // id is read (sessionFromBody keeps nothing else), and only a session id some track already holds gives ownership.
 export const SIBLING_WINDOW_MS = 24 * 3600_000;
@@ -996,8 +1000,7 @@ export function main(argv, p = paths()) {
 export function doctor(p, { exec = execFileSync, version = process.version } = {}) {
   const major = Number(/^v(\d+)/.exec(version)?.[1] ?? 0);
   const once = (args, timeout) => { try { return { ok: true, out: String(exec(resolveExe('gh'), args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout, cwd: safeCwd() })) }; } catch (err) { return { ok: false, out: String(err?.stdout ?? '') + String(err?.stderr ?? ''), missing: err?.code === 'ENOENT', timedOut: err?.code === 'ETIMEDOUT' || (Boolean(err?.signal) && err?.status === null) }; } };
-  // gh's first start on a cold machine (a fresh CI runner, a virus scan on Windows) can take longer than 15 s: a
-  // timeout is asked once more with more time, so it never reads as "gh is not installed" (CI flake, 2026-11-29).
+  // gh's first start on a cold machine (fresh CI runner, Windows virus scan) can exceed 15 s: retry once with more time.
   const run = (args) => { const r = once(args, 15000); return r.timedOut ? once(args, 60000) : r; };
   const ver = run(['--version']);
   const auth = ver.ok ? run(['auth', 'status']) : { ok: false };

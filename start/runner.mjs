@@ -15,10 +15,9 @@ const PROBE = "import sys; print(str(sys.version_info[0]) + '.' + str(sys.versio
 const MIN_PYTHON = [3, 7];
 
 // The pywinpty release installed into the Windows venv. Pinned (not "latest"): this is the version the terminal helper
-// was tested with, so a later release cannot change how claude is started. To move to a newer one: install it in a
-// scratch venv, run `CLOUD_PILOT_PYTHON=<that venv>\Scripts\python.exe node --test start/tests/pty.test.mjs` until it
-// passes, then change this line and the version in start/README.md. (pip's --require-hashes could pin the files too;
-// not done, since the hashes differ per Python version and platform.)
+// was tried with, so a later release cannot change how claude is started. To move to a newer one: try it in a scratch
+// venv (CLOUD_PILOT_PYTHON=<that venv>\Scripts\python.exe), then change this line and the version in start/README.md.
+// (pip's --require-hashes could pin the files too; not done, since the hashes differ per Python version and platform.)
 export const PYWINPTY_SPEC = 'pywinpty==3.1.2';
 
 // Programs are started by full path (found on PATH without looking in the current folder) and from the home folder, so a

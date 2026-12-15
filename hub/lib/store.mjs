@@ -91,6 +91,11 @@ export function writeJson(file, value, { backup = false } = {}) {
   }
 }
 
+// The tracked sessions; [] when the file cannot be read (nudges must never fail on it).
+export function readTracked(env = process.env) {
+  try { return readJson(paths(hubDir(env)).tracked, []); } catch { return []; }
+}
+
 export function listJson(dir) {
   if (!existsSync(dir)) return [];
   return readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => join(dir, f));

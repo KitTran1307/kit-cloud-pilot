@@ -199,12 +199,3 @@ the English label (the parser accepts both), and the visible line of an answer r
 (it is never parsed). One limit: an older copy of the script cannot wait on an ask written by the new one, because it would read
 the English label as part of the question text. A repository is upgraded as a whole by `setup --write`, which replaces the script
 that asks and the script that waits together.
-
-## Tests
-
-```
-node --test channel/tests/*.test.mjs
-```
-
-No network is used. `tests/fixtures/legacy-signed.json` holds an answer signed by the first implementation with a throwaway key,
-so the cross-check against it keeps running without the old code.

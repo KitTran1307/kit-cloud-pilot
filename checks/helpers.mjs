@@ -1,15 +1,9 @@
-// Shared builders for the channel tests: fake GitHub comments, signed answers, a fake GitHub API. Not a test file.
+// Shared builders for the protocol, keys and answer tests: fake GitHub comments, signed answers, a fake GitHub API. Not a test file.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { buildAskBody, buildAnswerPayload, buildAnswerBody, signAnswer, questionSha256, findVerifiedAnswer, listAsks } from '../cloud/channel.mjs';
-
-export const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
-export const CHANNEL_DIR = path.resolve(TESTS_DIR, '..');
-export const PILOT_ROOT = path.resolve(CHANNEL_DIR, '..');
-export const FIXTURES = path.join(TESTS_DIR, 'fixtures');
+import { buildAskBody, buildAnswerPayload, buildAnswerBody, signAnswer, questionSha256, findVerifiedAnswer, listAsks } from '../channel/cloud/channel.mjs';
 
 export const MIN = 60000;
 export const HOUR = 3600000;
@@ -17,7 +11,7 @@ export const T0 = Date.parse('2026-11-05T10:00:00Z');
 export const REPO = 'acme/app';
 export const PR = 7;
 export const ID = 'deploy-ok';
-export const AUTHOR = 'cloud-bot';
+const AUTHOR = 'cloud-bot';
 export const QUESTION = 'Deploy now?';
 export const ASK_ID = 100;
 export const HEAD = 'a1'.repeat(20);
@@ -115,8 +109,6 @@ export function fakeGithub(initial, {
   };
   return { api, comments, posts, state };
 }
-export const waitOpts = (over = {}) => ({ repo: REPO, pr: PR, id: ID, timeoutMin: 10, intervalSec: 60, askAuthors: null, ...over });
-export const clockDeps = (gh, startMs) => { let clock = startMs; return { api: gh.api, now: () => clock, sleep: async (ms) => { clock += ms; } }; };
 
 // Collects the lines a command prints.
 export function capture() {
@@ -125,8 +117,3 @@ export function capture() {
 }
 
 export const publicPem = (key = KEYS.publicKey) => key.export({ type: 'spki', format: 'pem' });
-
-// Every file below `dir`, as absolute paths (skips nothing).
-export function walk(dir) {
-  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)]));
-}

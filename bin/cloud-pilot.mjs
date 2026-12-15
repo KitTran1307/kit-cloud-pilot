@@ -5,6 +5,7 @@
 //   cloud-pilot start --brief-file <file> [--cwd <repo>] [--branch claude/<slug>]   start a cloud session and track it
 //   cloud-pilot track --repo owner/name [--branch claude/<slug>] [--url <link>] [--title <text>]
 //   cloud-pilot watch --repo owner/name | unwatch --repo owner/name   track new claude/* branches by themselves
+//   cloud-pilot race --brief-file <file> [--n 2..3] [--transfer-from <id>] | race check|settle|status --race <id>   2-3 cloud sessions on one task, the first verified wins
 //   cloud-pilot wait [--max-min 240]          wait for this session's events (one JSON line); run in the background
 //   cloud-pilot take [--settle-sec 60]        this session's events now, no waiting (for a plugin such as kit-cloud)
 //   cloud-pilot account [--ok <name>]         accounts set aside after a no-push; --ok once GitHub is reconnected
@@ -33,6 +34,7 @@ export async function main(argv) {
   if (!verb || verb === 'help' || verb === '--help' || verb === '-h') { console.log(USAGE); return verb ? 0 : 1; }
   if (verb === 'version' || verb === '--version') { console.log(JSON.stringify({ ok: true, version: version(), root: ROOT })); return 0; }
   if (verb === 'start') return (await import('../start/index.mjs')).main(rest);
+  if (verb === 'race') return (await import('../start/race.mjs')).main(rest);
   if (verb === 'nudge') return (await import('../hub/nudge.mjs')).runNudge(rest);
   if (verb === 'channel')return (await import('../channel/index.mjs')).main(rest);
   if (verb === 'questions') return (await import('../channel/index.mjs')).main(['questions', ...rest]);

@@ -13,6 +13,11 @@ import { resolveClaude } from '../../start/lib.mjs';
 const SESSION_RE = /\b(session_[A-Za-z0-9]{8,64})\b/;
 // Short: a live send takes about 3 s; the answer that triggers one is already posted.
 export const NUDGE_TIMEOUT_MS = 30_000;
+
+// Reads a PR through gh. Loaded only when a PR has to be read: the channel module is large and needs gh.
+export async function defaultApi(path) {
+  return (await import('../../channel/cloud/channel.mjs')).ghApi(path);
+}
 // A message is one argument of claude -p. One that starts with "-" would read as an option, so it gets a lead-in.
 const MAX_TEXT = 4000;
 
@@ -69,8 +74,7 @@ export function sendCommand(text, found, { env = process.env, claude } = {}) {
   if (msg.startsWith('-')) msg = `Message: ${msg}`;
   // The session belongs to the account that started it: run claude as that account when the track recorded it. The
   // account "default" is the one Claude Code uses with no CLAUDE_CONFIG_DIR (the desktop app's own sign-in, a plain
-  // claude): the variable is removed, not inherited from whichever session started the hub (2026-11-25: a conflict
-  // notice for a desktop app session went out as another account and got "Session not found").
+  // claude): the variable is removed, not inherited from whichever session started the hub (else the notice goes out as another account: "Session not found").
   const childEnv = { ...env };
   if (found.configDir) childEnv.CLAUDE_CONFIG_DIR = found.configDir;
   else if (found.account === 'default') delete childEnv.CLAUDE_CONFIG_DIR;
@@ -106,8 +110,7 @@ function result(found, r) {
 // The other accounts a send may try when the first answers "Session not found" or has lost its login: the config
 // folders the tracks recorded, then the other Claude config folders in the home folder (~/.claude-<name> with a
 // .claude.json: only their names are read), then "default". A desktop app session belongs to the app's account, which
-// may be signed in only in one of those folders (2026-11-26: "default" had no CLI login, ~/.claude-acc3 was the same
-// account). Each try costs one claude start (about 3 s); a wrong account only fails.
+// may be signed in only in one of those folders (e.g. "default" has no CLI login but another folder is the same account). Each try costs one claude start (about 3 s); a wrong account only fails.
 export const MAX_ALTERNATES = 8;
 // One key per account: the same folder written with \ or /, a trailing slash or other letter case is one account.
 const accountKey = (dir) => (dir ? asAccount({ configDir: dir }).toLowerCase() : 'default');
