@@ -144,9 +144,11 @@ still judged at the current head.
    `CLAUDE.md` is a symlink or junction, it refuses, and each file is written to a temp file in its folder and renamed into place. **Commit and push those files to the default branch yourself**: cloud sessions read
    them from there.
 
-3. **Tell the hub** which key to trust, so it can show which questions are still open: set `CLOUD_PILOT_ASK_PUBLIC_KEY` to the
-   path of `ed25519-public.pem` and, optionally, `CLOUD_PILOT_ASK_KEY_FINGERPRINT` to the value `cloud-pilot channel fingerprint`
-   prints.
+3. **Only for a key kept elsewhere:** the hub reads your public key to see which questions are answered. It finds the one
+   `keygen` made by itself (`ed25519-public.pem` in the key dir, or beside `CLOUD_PILOT_PRIVATE_KEY`). When there is no such
+   file, for example with your own private key alone, set `CLOUD_PILOT_ASK_PUBLIC_KEY` to the path of the public key (PEM);
+   until then answered questions still show as open. `CLOUD_PILOT_ASK_KEY_FINGERPRINT` optionally pins it to the value
+   `cloud-pilot channel fingerprint` prints.
 
 4. **A cloud session asks and waits**, as the `CLAUDE.md` block says:
 

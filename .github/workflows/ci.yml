@@ -13,14 +13,18 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      matrix:
+        node: [22, 26]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
       - run: npm install -g @anthropic-ai/claude-code
       - run: node scripts/check.mjs
-      - run: node --test checks/protocol.test.mjs checks/keys.test.mjs checks/answer.test.mjs
+      - run: node --test "checks/*.test.mjs"
       - run: node checks/smoke.mjs
       - run: bash -n hub/hub-wait.sh
       - run: claude plugin validate .
+      - run: claude plugin test .

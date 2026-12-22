@@ -9,10 +9,15 @@ HUB="$(cd "$(dirname "$0")" && pwd)/hub.mjs"
 command -v node >/dev/null 2>&1 || { echo '{"status":"error","message":"node is not on PATH"}'; exit 1; }
 MAX_MIN=240
 SETTLE=60
+number() { # <option> <value>
+  case "$2" in
+    ''|*[!0-9]*) echo "{\"status\":\"usage\",\"message\":\"$1 must be a whole number, 0 or more\"}"; exit 1 ;;
+  esac
+}
 while [ $# -gt 0 ]; do
   case "$1" in
-    --max-min) MAX_MIN="$2"; shift 2 ;;
-    --settle-sec) SETTLE="$2"; shift 2 ;;
+    --max-min) number "$1" "${2:-}"; MAX_MIN=$((10#$2)); shift 2 ;;
+    --settle-sec) number "$1" "${2:-}"; SETTLE=$((10#$2)); shift 2 ;;
     *) echo "{\"status\":\"usage\",\"message\":\"unknown option $1\"}"; exit 1 ;;
   esac
 done

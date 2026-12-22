@@ -11,7 +11,7 @@
 import { appendFileSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { addTrack, ensureHub, caller, accountName } from '../hub/hub.mjs';
+import { addTrack, ensureHub, caller, accountName, originOf, refreshState } from '../hub/hub.mjs';
 import { paths, hubDir, privateDir, privateFile, writeJson } from '../hub/lib/store.mjs';
 import { asideMessage, setAsideOf } from '../hub/lib/accounts.mjs';
 import { rmSync, writeFileSync } from 'node:fs';
@@ -88,11 +88,15 @@ function isDirectory(dir) {
 // Registers the session with the hub. The session is already running, so nothing here may fail the start.
 function track({ args, env, cwd, me, url, title, branch, p, spawnHub, sessionId, brief }) {
   if (!args.track) return 'skipped: --no-track';
-  if (!me.gh) return 'skipped: no GitHub origin';
+  if (!me.gh) {
+    return originOf(cwd) ? `skipped: origin is not recognised as GitHub; if it is, run: cloud-pilot track --repo <owner/name>${branch ? ` --branch ${branch}` : ''} --url "${url}"`
+      : 'skipped: no GitHub origin';
+  }
   const briefFile = keepBrief(p, sessionId, brief); // only for a tracked session: the hub deletes it with the track
   try {
     const t = addTrack(p, { kind: 'branch', repo: me.gh, branch, url, title, briefFile }, me, Date.now(), env);
     const hub = { id: t.id };
+    refreshState(p);
     try { ensureHub(p, { spawnHub }); } catch (err) { hub.daemon = `not started: ${String(err?.message ?? err).slice(0, 200)}`; }
     return hub;
   } catch (err) {

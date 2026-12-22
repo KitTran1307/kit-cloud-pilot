@@ -84,19 +84,35 @@ export function withVenvLock(dir, fn, { staleMs = VENV_LOCK_STALE_MS, waitMs = V
   try { return fn(touch); } finally { rmSync(lock, { recursive: true, force: true }); }
 }
 
-// The Python that will run pty_run.py. macOS and Linux: any Python 3. Windows: one that has pywinpty, else a venv
-// under <data dir>/venv, created once and reused.
-export function preparePython({ env = process.env, platform = process.platform, dataDir, exec = defaultExec, exists = existsSync } = {}) {
+const GET_PYTHON = {
+  darwin: 'run "xcode-select --install" (it brings python3)',
+  linux: 'install the python3 package of your distribution',
+};
+
+// The Python to build on, or a StartError that says what to install.
+function basePython({ env, platform, exec }) {
   const base = findPython({ env, platform, exec });
   if (!base) {
     throw new StartError(setting('PYTHON', env)
       ? `CLOUD_PILOT_PYTHON is set to "${setting('PYTHON', env)}", which is not a working Python 3.7 or newer`
-      : 'Python 3.7 or newer is required to give claude a terminal, and none was found: install it from https://www.python.org/downloads/ (python3, python or "py -3" must run), or set CLOUD_PILOT_PYTHON to a Python 3 executable');
+      : `Python 3.7 or newer is required to give claude a terminal, and none was found: ${GET_PYTHON[platform] ?? 'install it from https://www.python.org/downloads/ (python3, python or "py -3" must run)'}, or set CLOUD_PILOT_PYTHON to a Python 3 executable`);
   }
-  if (platform !== 'win32') {
-    if (!canPty(base, exec)) throw new StartError(`this Python (${shown(base)}) has no "pty" module: use a standard Python 3 build for macOS or Linux, or set CLOUD_PILOT_PYTHON`);
-    return base;
-  }
+  if (platform !== 'win32' && !canPty(base, exec)) throw new StartError(`this Python (${shown(base)}) has no "pty" module: use a standard Python 3 build for macOS or Linux, or set CLOUD_PILOT_PYTHON`);
+  return base;
+}
+
+// For `doctor`: whether `start` will have a terminal, installing nothing: { ok } or { ok: false, problem }. On Windows a
+// plain Python is enough: `start` adds pywinpty by itself.
+export function checkTerminal({ env = process.env, platform = process.platform, exec = defaultExec } = {}) {
+  if (platform === 'win32' && !setting('PYTHON', env) && canConpty(exec, env)) return { ok: true };
+  try { basePython({ env, platform, exec }); return { ok: true }; } catch (err) { return { ok: false, problem: err.message }; }
+}
+
+// The Python that will run pty_run.py. macOS and Linux: any Python 3. Windows: one that has pywinpty, else a venv
+// under <data dir>/venv, created once and reused.
+export function preparePython({ env = process.env, platform = process.platform, dataDir, exec = defaultExec, exists = existsSync } = {}) {
+  const base = basePython({ env, platform, exec });
+  if (platform !== 'win32') return base;
   if (canPty(base, exec)) return base; // pywinpty is already there
   const venv = join(dataDir, 'venv');
   const venvPython = { cmd: join(venv, 'Scripts', 'python.exe'), args: [] };

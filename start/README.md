@@ -25,10 +25,15 @@ node start/index.mjs --cwd /path/to/repo --brief-file brief.md
 | Python | 3.7 or newer (`python3` or `python`); standard library only | only as a fallback when ConPTY is unavailable (Windows older than 10 1809, or PowerShell not allowed to compile the helper), or when `CLOUD_PILOT_PYTHON` is set: 3.7 or newer with `pywinpty`, installed for you, see below |
 | git | on `PATH` (finds the GitHub origin for tracking) | same |
 
-Tracking also needs what the hub needs: the GitHub CLI (`gh`) signed in. Run `node hub/hub.mjs doctor` to check.
+Tracking also needs what the hub needs: the GitHub CLI (`gh`) signed in. `cloud-pilot doctor` checks all of this and
+installs nothing. On macOS, `python3` comes with the Xcode command line tools (`xcode-select --install`).
 
-**Windows, first use.** `start` creates a virtual environment under the hub's data folder (`<data dir>/venv`), installs
-`pywinpty` into it with pip, and reuses it afterwards. This needs Python's `venv` module, pip and internet access once.
+A start may take up to its `--timeout` (180 s), a race that long per worker: run `start` and `race` with a long time limit
+or in the background.
+
+**Windows without ConPTY.** Normally nothing is installed. Only when ConPTY cannot be used (see the table) does `start`
+create a virtual environment under the hub's data folder (`<data dir>/venv`), install
+`pywinpty` into it with pip, and reuse it afterwards. This needs Python's `venv` module, pip and internet access once.
 If that fails, the error says what to run by hand:
 
 ```
@@ -100,7 +105,9 @@ cloud-pilot race --transfer-from <trackId|session_id> [--findings-file f] [--cwd
 ```
 
 A cloud session cannot be killed from outside, so "end" is a message telling it to stop and close its PR, plus untracking
-it in the hub. `--transfer-from` starts the new session in the current repo (use `--cwd <repo>` for another) and by default
+it in the hub. A session that did not get the message stays tracked and is listed in `still_running`; `next` says how to
+try again (the same `settle` or `abort`), or, for one that no longer exists, `cloud-pilot untrack --id <id>` and then the same command (it then counts as
+`dropped`). A race cut off while starting can be checked, settled or aborted too (`race status` lists it). `--transfer-from` starts the new session in the current repo (use `--cwd <repo>` for another) and by default
 ends the old session; add `--keep-predecessor` to leave it running. If the old session kept no brief, pass `--brief-file`
 or `--brief`. It refuses at once on a local-only account (`CLOUD_PILOT_LOCAL_ONLY`).
 
@@ -120,7 +127,9 @@ or `--brief`. It refuses at once on a local-only account (`CLOUD_PILOT_LOCAL_ONL
 `--branch` wins. Without it, the branch is the first `claude/<slug>` on a line of the brief that also contains the word
 "branch": `Work on branch claude/pricing-table and open a PR`. A `claude/...` anywhere else is ignored, and so is part of
 a longer path (`.claude/cloud/policy.md`, `origin/claude/x`). No such line means no branch: the session is still tracked,
-by its URL. `--branch` must look like `claude/<slug>` (the hub's rule); anything else is a usage error and nothing starts.
+by its URL. Its pull request ends with that link, so once one is open the track follows that PR's branch; with no PR for
+4 hours it ends with `abandoned`. Until the PR shows, the hub cannot see pushes, so there is no `no-push` for it: naming
+the branch is better. `--branch` must look like `claude/<slug>` (the hub's rule); anything else is a usage error and nothing starts.
 
 ## What it prints
 
@@ -138,7 +147,7 @@ Success:
 | `repo` | `owner/name` of the GitHub origin, or `""` |
 | `branch` | The branch used for tracking, or `""` |
 | `environment` | The `--environment` id that was asked for, or `"default"` when none was given (the account's default environment) |
-| `hub` | `{"id":"<track id>"}` when registered; `"skipped: --no-track"` or `"skipped: no GitHub origin"`; `"failed: <why>"` if registering failed. If the hub could not be launched the object also has `"daemon":"not started: <why>"`. A hub problem never turns a started session into a failure. |
+| `hub` | `{"id":"<track id>"}` when registered; `"skipped: --no-track"`, `"skipped: no GitHub origin"`, or `"skipped: origin is not recognised as GitHub; ..."` with the `track` command to run if it is one; `"failed: <why>"` if registering failed. If the hub could not be launched the object also has `"daemon":"not started: <why>"`. A hub problem never turns a started session into a failure. |
 
 Failure:
 

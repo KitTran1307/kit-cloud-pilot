@@ -14,7 +14,7 @@ cloud-pilot unwatch --repo owner/name
 cloud-pilot track-repo --repo owner/name [--release-tree <clean checkout>]   # events for every claude/* PR
 cloud-pilot untrack --id <id>
 cloud-pilot status [--json]
-cloud-pilot doctor                           # node, gh, gh login, data folder: one JSON line
+cloud-pilot doctor                           # node, git, gh and its login, claude, a terminal for it: one JSON line
 cloud-pilot stop
 bash hub-wait.sh [--max-min 240] [--settle-sec 60]   # wait for this session's events (run in the background)
 cloud-pilot take [--settle-sec 60] [--hold]  # one look, no waiting: this session's events, then gone from the queue
@@ -27,11 +27,12 @@ sets in its tool shells. `track`, `watch` and `wait` start the hub when it is no
 
 ## What it does on each round (every 2 minutes; 5 when every session has been quiet for 30 minutes)
 
-- One cached PR-list call per repo. Every GET goes through `gh api -i` with an ETag, so an unchanged answer is a 304
+- One cached PR-list call per repo (only the fields it needs are kept). Every GET goes through `gh api -i` with an ETag, so an unchanged answer is a 304
   that GitHub does not count against the rate limit. Comments are re-read only when a PR changed, CI only while it can
   still change.
 - Each repo is read with its owner's own `gh` login when `gh` holds several accounts, else the active one. Tokens stay
-  in memory (passed to `gh` as `GH_TOKEN`), never written or logged. A 404 on a PR list is an error (no access), never
+  in memory (passed to `gh` as `GH_TOKEN`), never written or logged, and are read again every 10 minutes and after a
+  401, so logins that expire (`gh` 2.103 and later) keep working. A 404 on a PR list is an error (no access), never
   "no PRs".
 - Branch session events: `pr-opened` (not for a draft: told when the PR is marked ready, or merged as a draft), `merged`, `closed`, `gone`, `ci-failed`, `conflict` (urgent, once per head commit: the open PR of a tracked branch has merge conflicts with its
   base, GitHub's `mergeable_state` `dirty`, read with one cached PR call per open tracked PR; fields `pr`, `pr_url`, `head`,
@@ -45,7 +46,14 @@ sets in its tool shells. `track`, `watch` and `wait` start the hub when it is no
   `reminder`; the person also gets a desktop notification each time), `no-push` (urgent, once: a track registered
   with its session link saw no branch, commit or PR 20 min after it was made, or `CLOUD_PILOT_NO_PUSH_MIN`; see
   "Accounts set aside" below), `stalled` (1 h quiet),
-  `abandoned` (4 h quiet with no PR; 72 h with a PR waiting), `error` (3 failed rounds in a row, reported once).
+  `abandoned` (4 h quiet with no PR; 72 h with a PR waiting), `error` (3 failed rounds in a row, reported once; not for a
+  lost connection, which only `status` shows). A track ends with a final `error` after 24 h of polls answered
+  "no access" or "not found". Being offline or signed out never ends one while its local session is open; with that
+  session closed it ends after 72 h of failed polls (a whole-repo track after 12 h). Time asleep does not count.
+- A session tracked by its link alone (`track --url`, or a brief that names no branch) follows the branch of its pull
+  request once there is one with that link in its body, open or made since the track; with none for 4 h it ends with
+  `abandoned`. `track` with neither
+  a branch nor a link says so in `warning`.
 - Auto-handling (on; `CLOUD_PILOT_AUTOFIX=0` turns it off): on `ci-failed` or `conflict` of a branch track (not whole-repo
   tracks) whose cloud session is known (the link from `start` / `track --url`, else the one at the end of the PR body),
   the hub sends that session one fixed notice written by the plugin (repository, PR number, commit, base branch name; no
@@ -108,7 +116,8 @@ sets in its tool shells. `track`, `watch` and `wait` start the hub when it is no
 - Routing (1.17.0): a cloud session's events go only to the local session that started it (or tracked or claimed its
   branch), never to other sessions open on the same repo. While that session is gone (closed, `/clear`, its process
   now runs another session) or not reading (an urgent event unread for 15 min), its events wait in its queue and a
-  desktop notification is shown for urgent ones, at most once an hour per track (a question is always shown).
+  desktop notification is shown for urgent ones, also when nothing newer happens, at most once an hour per track (a
+  question is always shown).
   Resuming that session (`claude --resume`, same session id) delivers them; to move a track to another session on
   purpose, run `cloud-pilot track --repo <owner/name> --branch claude/<slug>` there: it takes the track and its queued
   events. Only a repo watch, and a branch it found that no session claimed, pass to another live session on the same
@@ -127,9 +136,10 @@ lapsed: the session can work but can neither clone again nor push. The hub then 
 (`accounts.json`) and `cloud-pilot start` refuses it with `{"ok":false,"set_aside":{...}}`, so no further session is
 sent where it cannot push. The `no-push` event carries `account`, `account_set_aside: true` and `brief_file` (the
 private copy of the brief `start` keeps), so the local session can take the work over. The account comes back by
-itself when a session of it pushes after all (a slow first push was not a lapsed connection), or when the person
-reconnects GitHub (https://claude.ai/connect-github, or `/web-setup` in that account) and runs
-`cloud-pilot account --ok <account>`. `cloud-pilot account` lists the accounts set aside; the kit-cloud band names
+itself after 4 hours, or when a session of it pushes after all (a slow first push was not a lapsed connection), or when
+the person reconnects GitHub (https://claude.ai/connect-github, or `/web-setup` in that account) and runs
+`cloud-pilot account --ok <account>`. When another session of the account pushed in the last 24 hours its connection
+works: then only the event is sent and nothing is set aside. `cloud-pilot account` lists the accounts set aside; the kit-cloud band names
 this session's account when it is one of them.
 
 ## Settings (environment variables)
@@ -145,7 +155,7 @@ this session's account when it is one of them.
 | `CLOUD_PILOT_AUTOFIX=0` | No notice to a session about its failed CI or conflict. |
 | `CLOUD_PILOT_NO_PUSH_MIN` | Minutes a started session may go without a push before `no-push` (5 to 120, default 20). Shorter suits briefs whose first step is to push the branch. |
 | `CLOUD_PILOT_RELEASE_BRANCHES`, `CLOUD_PILOT_RELEASE_PATHS` | Release check of `track-repo --release-tree`: the branches as `main:release` (default) and a regular expression of the paths that need a release (default: all). |
-| `CLOUD_PILOT_ASK_PUBLIC_KEY`, `CLOUD_PILOT_ASK_KEY_FINGERPRINT` | Ed25519 public key (PEM path) and optional SPKI sha256 pin for verifying signed answers to `kit-channel` questions. Without a key every question counts as unanswered. |
+| `CLOUD_PILOT_ASK_PUBLIC_KEY`, `CLOUD_PILOT_ASK_KEY_FINGERPRINT` | Ed25519 public key (PEM path) and optional SPKI sha256 pin for verifying signed answers to `kit-channel` questions. Default: the public key `cloud-pilot channel keygen` made, picked up by a running hub too. Without a key every question counts as unanswered. |
 
 `CLOUD_PILOT_NOTIFY`, `CLOUD_PILOT_DELETE_MERGED` and `CLOUD_PILOT_NO_PUSH_MIN` are stored on each track when it is registered. The others (alerts and auto-handling included) are read by
 the running hub: after changing them, `cloud-pilot stop` (the next `track`, `watch` or `wait` starts it again).

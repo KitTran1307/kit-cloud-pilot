@@ -4,12 +4,12 @@
 
 | Part | Reads | Writes | Runs | Network |
 | --- | --- | --- | --- | --- |
-| hub (`cloud-pilot track/watch/wait/status`) | its data folder | its data folder (`~/.claude/cloud-pilot`) | `gh`, `git` | GitHub API through `gh` |
-| start (`cloud-pilot start`) | the brief file, the repo's origin | a line per start in `sessions.jsonl` (no brief text); with `--environment`, `start-settings/<env_id>.json` (only that id) | `python` + `claude --cloud` | Claude Code |
+| hub (`cloud-pilot track/watch/wait/status`) | its data folder; the public half of your signing key (never the private key) | its data folder (`~/.claude/cloud-pilot`) | `gh`, `git`; `ssh -G` when a remote names an ssh alias (reads your ssh config, connects to nothing) | GitHub API through `gh` |
+| start (`cloud-pilot start`) | the brief file, the repo's origin | a line per start in `sessions.jsonl` (no brief text); with `--environment`, `start-settings/<env_id>.json` (only that id) | a terminal helper + `claude --cloud`: Windows PowerShell on Windows, `python` on macOS and Linux and as the Windows fallback (which installs the pinned `pywinpty` from PyPI into a venv in the data folder once) | Claude Code; PyPI for that fallback |
 | channel (`channel`, `answer`) | the question comment, your private key | a signed answer comment; `channel setup` writes into the repo you name | `gh` | GitHub API |
 | plugin | environment | `install.json` in the data folder | the CLI, for `/pilot` | none |
 
-- **Tokens:** `gh auth token` answers stay in memory and reach `gh` as `GH_TOKEN`; they are never written or logged.
+- **Tokens:** `gh auth token` answers stay in memory for about 10 minutes and reach `gh` as `GH_TOKEN`; they are never written or logged.
 - **Writes on GitHub:** answer comments you ask for, and, only with `CLOUD_PILOT_DELETE_MERGED=1`, deleting a merged
   `claude/*` branch you tracked yourself while it still points at the merged commit.
 - **Alerts (off unless you set them):** `CLOUD_PILOT_NOTIFY_CMD` is your own command, run with your permissions and

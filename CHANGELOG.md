@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.19.0
+
+- **Keeps working when GitHub logins expire.** Logins that `gh` renews are read again every 10 minutes and after a
+  refusal, and `gh` is never stopped while it may be renewing one.
+- **Sleep, no network or a signed-out `gh` no longer ends your tracking while your session is open.** If the session is
+  closed and GitHub cannot be read for 72 hours, tracking stops by itself.
+- **Urgent news you did not read reaches your desktop.** An urgent event left unread for 15 minutes, or whose session has
+  closed, shows one desktop notification. `CLOUD_PILOT_NOTIFY=0` still turns this off.
+- **A session tracked by its link follows its pull request** once there is one, and ignores one it finished earlier.
+- **An account set aside after a silent start comes back by itself after 4 hours**, and is not set aside at all when it
+  pushed in the last day.
+- **Races:** a stop message that failed is sent again by the same command, a race cut off while starting can still be
+  settled or aborted, and a session that no longer exists can be dropped with `untrack`.
+- **`/pilot doctor` answers in plain words** and checks everything `start` needs, without installing anything.
+- **Less to download.** Pull request lists are cached, so a poll of a busy repository costs almost nothing when nothing
+  changed.
+- The hub finds the public key made by `channel keygen` by itself, GitHub remotes that use an ssh alias are recognised,
+  `status` is right immediately after `track` and `untrack`, and wrong numbers for `wait` are refused.
+
 ## 1.18.0
 
 - **No cloud news lost when a session closes at the wrong moment.** `take --hold` keeps a copy of what a plugin took

@@ -6,7 +6,7 @@ import { resolveExe, safeCwd } from './exe.mjs';
 import {
   pendingQuestions, staleQuestions, stripHidden, displayQuestion, fileNames, isAgentConfigPath, PR_FILES_PAGE, PR_FILES_PAGES,
 } from './asks.mjs';
-import { sessionFromBody } from './send.mjs';
+import { sessionFromBody, sessionIdOf } from './send.mjs';
 
 const toMs = (iso) => (iso ? Date.parse(iso) : NaN);
 
@@ -165,6 +165,8 @@ export function snapshot(api, repo, tracks, { nowMs = Date.now(), publicKey = nu
   const pulls = api.get(`repos/${repo}/pulls?state=all&per_page=50&sort=updated&direction=desc`, { notFound: 'throw' }) ?? [];
   const branchTracks = tracks.filter((t) => t.kind === 'branch' && t.branch);
   const watchedBranches = new Set(branchTracks.map((t) => t.branch));
+  // Sessions tracked by their link only: their PR is known by the session link in its body.
+  const sessions = new Set(tracks.filter((t) => t.kind === 'branch' && !t.branch).map((t) => sessionIdOf(t.url)).filter(Boolean));
   const wholeRepo = tracks.some((t) => t.kind === 'repo');
   const discover = tracks.some((t) => t.kind === 'repo' && t.discover);
   const askAuthors = tracks.find((t) => t.askAuthors?.length)?.askAuthors ?? null;
@@ -181,7 +183,7 @@ export function snapshot(api, repo, tracks, { nowMs = Date.now(), publicKey = nu
     prs[ref] = prFact(p);
   };
   for (const p of pulls) {
-    if (wholeRepo || watchedBranches.has(p.head?.ref)) take(p);
+    if (wholeRepo || watchedBranches.has(p.head?.ref) || (sessions.size && sessions.has(sessionFromBody(p.body)?.sessionId))) take(p);
   }
   // A repo track keeps the PRs that slid out of the window (unchanged), so they are not "opened" again later.
   if (wholeRepo) {

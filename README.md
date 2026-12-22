@@ -28,7 +28,9 @@ Want to *see* the sessions above the prompt? Add the optional band,
 - **Node.js 18+** and the **GitHub CLI** `gh`, signed in (`gh auth login`) with access to your repos.
 - **A terminal for `claude --cloud`**, which `cloud-pilot start` provides by itself. On Windows 10 1809 or later it uses
   Windows' own pseudo-console (ConPTY) through the built-in Windows PowerShell: nothing to install. On macOS and Linux
-  it uses Python 3, which they ship with. Python with `pywinpty` stays a fallback on Windows where ConPTY is unavailable.
+  it uses Python 3: on macOS it comes with the Xcode command line tools (`xcode-select --install`), most Linux systems
+  have it, a minimal one may need the `python3` package. Python with `pywinpty` stays a fallback on Windows where ConPTY
+  is unavailable. `/pilot doctor` says what is missing.
 - Windows, macOS or Linux.
 
 ## Install
@@ -111,9 +113,9 @@ Environment variables (for example in the `env` block of `~/.claude/settings.jso
 | `CLOUD_PILOT_NTFY_TOPIC`, `CLOUD_PILOT_NTFY_URL` | Send alerts to an ntfy topic (letters, digits, `-`, `_`, up to 64); server default `https://ntfy.sh` (`http` or `https`) |
 | `CLOUD_PILOT_AUTOFIX=0` | The hub does not tell a session to fix its own failed CI or merge conflict |
 | `CLOUD_PILOT_DELETE_MERGED=1` | Delete a tracked `claude/*` branch after its PR merges (only while it still points at the merged commit; never branches found by `watch`) |
-| `CLOUD_PILOT_NO_PUSH_MIN` | Minutes a started session may go without pushing before `no-push` sets its account aside (5-120, default 20) |
+| `CLOUD_PILOT_NO_PUSH_MIN` | Minutes a started session may go without pushing before `no-push` sets its account aside for up to 4 hours (5-120, default 20) |
 | `CLOUD_PILOT_KEY_DIR`, `CLOUD_PILOT_PRIVATE_KEY` | Where the question channel's signing key lives (default `~/.cloud-pilot/keys`), or an existing key file |
-| `CLOUD_PILOT_ASK_PUBLIC_KEY`, `CLOUD_PILOT_ASK_KEY_FINGERPRINT` | Public key (and pin) the hub uses to tell answered questions from open ones |
+| `CLOUD_PILOT_ASK_PUBLIC_KEY`, `CLOUD_PILOT_ASK_KEY_FINGERPRINT` | Public key (and pin) the hub uses to tell answered questions from open ones; needed only when the key is not the one `channel keygen` made |
 | `CLOUD_PILOT_CLAUDE_BIN` | The `claude` executable, when it is not on `PATH` |
 | `CLOUD_PILOT_NUDGE=0` | `answer` does not tell the cloud session that asked to read its answer (`claude -p … --cloud <session>`) |
 | `CLOUD_PILOT_PERMISSION_MODE` | Permission mode `start` gives new cloud sessions: `auto`, `acceptEdits` or `plan` (`--permission-mode` overrides it). Cloud sessions have no bypass mode |

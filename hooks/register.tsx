@@ -30,13 +30,26 @@ export function cliPath(root: string): string {
   return `${trimSlash(root).replace(/\\/g, '/')}/bin/cloud-pilot.mjs`
 }
 
-async function runCli($: EngineInterface, args: string[]): Promise<string> {
+/** Longer than doctor's own limits added up: it is never killed while gh renews the person's login. */
+const DOCTOR_TIMEOUT_MS = 6 * 60_000
+
+async function runCli($: EngineInterface, args: string[], timeoutMs = 30_000): Promise<string> {
+  const started = await $.clock.now()
   try {
-    const r = await $.process.run(['node', cliPath($.plugin.root), ...args], { timeoutMs: 30_000 })
+    const r = await $.process.run(['node', cliPath($.plugin.root), ...args], { timeoutMs })
     return (r.stdout || r.stderr).trim() || `exit ${r.exitCode}`
   } catch (err) {
+    if ((await $.clock.now()) - started >= timeoutMs - 1000) return `cloud-pilot did not finish in ${Math.round(timeoutMs / 1000)} s. Try again in a moment.`
     return `node did not run (${(err as Error).message}). Install Node 18+ and make sure node is on PATH.`
   }
+}
+
+/** doctor's JSON line in plain words; anything else as it came. */
+export function doctorText(out: string): string {
+  let d: { ok?: unknown; node?: unknown; gh?: unknown; dir?: unknown; running?: unknown; problems?: unknown }
+  try { d = JSON.parse(out) } catch { return out }
+  if (d?.ok !== true) return Array.isArray(d?.problems) ? `cloud-pilot needs:\n${d.problems.map(p => `- ${p}`).join('\n')}` : out
+  return `cloud-pilot is ready: node ${d.node}, gh ${d.gh} signed in. Data: ${d.dir}. Hub ${d.running ? 'running' : 'not running (starts when something is tracked)'}.`
 }
 
 export const register: Register = on => {
@@ -53,7 +66,7 @@ export const register: Register = on => {
 
   on('command.run', { command: 'pilot' }, async ($, e) => {
     const verb = String(e.args ?? '').trim().split(/\s+/)[0]?.toLowerCase() || 'status'
-    if (verb === 'doctor') return { text: await runCli($, ['doctor']) }
+    if (verb === 'doctor') return { text: doctorText(await runCli($, ['doctor'], DOCTOR_TIMEOUT_MS)) }
     if (verb === 'help') return { text: await runCli($, ['help']) }
     if (verb === 'status') return { text: await runCli($, ['status']) }
     return { text: 'Usage: /pilot [status | doctor | help]' }

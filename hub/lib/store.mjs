@@ -33,7 +33,7 @@ export function paths(dir = hubDir()) {
     lock: join(dir, 'tracked.lock'),
     accounts: join(dir, 'accounts.json'),
     briefs: join(dir, 'briefs'),
-    // { trackId: ms } of the last follow-up a local session sent each tracked cloud session (cloud-pilot nudge).
+    // { trackId: ms }: the asks of that track made before then count as handled (cloud-pilot dismiss).
     handled: join(dir, 'handled.json'),
   };
 }
@@ -50,7 +50,7 @@ export function readJson(file, fallback, { cache = false } = {}) {
       text = readFileSync(file, 'utf8');
     } catch (err) {
       if (err.code === 'ENOENT') return fallback;
-      if (i >= 10) throw new Error(`kit-hub: cannot read ${file}: ${err.message}`);
+      if (i >= 10) throw new Error(`cloud-pilot: cannot read ${file}: ${err.message}`);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
       continue;
     }
@@ -62,7 +62,7 @@ export function readJson(file, fallback, { cache = false } = {}) {
       try {
         return JSON.parse(readFileSync(`${file}.bak`, 'utf8'));
       } catch {
-        throw new Error(`kit-hub: ${file} is damaged and has no usable .bak: ${err.message}`);
+        throw new Error(`cloud-pilot: ${file} is damaged and has no usable .bak: ${err.message}`);
       }
     }
   }
@@ -134,7 +134,7 @@ export function withLock(p, fn) {
           rmSync(aside, { recursive: true, force: true });
         }
       } catch { /* gone already, or another process renamed it */ }
-      if (Date.now() - started > 10_000) throw new Error('kit-hub: lock busy');
+      if (Date.now() - started > 10_000) throw new Error('cloud-pilot: lock busy');
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
     }
   }

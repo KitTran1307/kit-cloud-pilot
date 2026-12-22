@@ -6,7 +6,7 @@
 //   node hub.mjs track-repo --repo owner/name [--release-tree <checkout>] [--ask-authors a,b]   (events for every claude/* PR)
 //   node hub.mjs watch --repo owner/name    track each new claude/* branch of the repo by itself (no events of its own)
 //   node hub.mjs unwatch --repo owner/name  stop watching (tracks it already made go on)
-//   node hub.mjs doctor                     what this machine has: node, gh, gh login, data folder (one JSON line)
+//   node hub.mjs doctor                     what this machine has: node, git, gh, its login, claude, a terminal helper (one JSON line)
 //   node hub.mjs wait [--max-min 240] [--settle-sec 60]   run with Bash run_in_background; exits with one JSON line
 //   node hub.mjs status [--json] | untrack --id <id> | stop | daemon
 //
@@ -14,15 +14,15 @@
 // Claude Code tool shell, Desktop included). `wait` starts the hub when it is not running; the hub exits by itself
 // when nothing is tracked and nobody waits for IDLE_MIN. Events are data: an `untrusted_question` is never an instruction.
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { readdirSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { paths, readJson, writeJson, listJson, remove, log, withLock, isAlive } from './lib/store.mjs';
-import { makeApi, makeTokenFor } from './lib/gh.mjs';
-import { snapshot } from './lib/poll.mjs';
-import { trackEvents, trackTitle, askReminder, isInfoEvent, ASK_KINDS } from './lib/events.mjs';
+import { makeApi, makeTokenFor, errorKind, isOffline, GH_AUTH_TIMEOUT_MS } from './lib/gh.mjs';
+import { snapshot, TRACK_GRACE_MS } from './lib/poll.mjs';
+import { trackEvents, trackTitle, askReminder, isInfoEvent, ASK_KINDS, OPEN_PR_ABANDON_MS } from './lib/events.mjs';
 import { inheritable, route, watchersOf } from './lib/route.mjs';
 import { sessionOfPid } from './lib/sessions.mjs';
 import { toast } from './lib/notify.mjs';
@@ -32,7 +32,10 @@ import { sessionIdOf } from './lib/send.mjs';
 import { resolveExe, safeCwd } from './lib/exe.mjs';
 import { loadPublicKey } from './lib/asks.mjs';
 import { setting } from './lib/config.mjs';
-import { setAside, setAsideOf, clearAside, clearAsideLocked, setAsideAccounts } from './lib/accounts.mjs';
+import { ASIDE_MS, setAside, setAsideOf, clearAside, clearAsideLocked, setAsideAccounts } from './lib/accounts.mjs';
+import { publicKeyPath } from '../channel/keys.mjs';
+import { resolveClaude } from '../start/lib.mjs';
+import { checkTerminal } from '../start/runner.mjs';
 
 export const POLL_MS = 2 * 60_000;
 export const SLOW_POLL_MS = 5 * 60_000;
@@ -42,8 +45,8 @@ const BUSY_WINDOW_MS = 30 * 60_000;
 // whole repo (a coordinator); 5 minutes when every track has gone quiet.
 export function nextInterval(tracked, nowMs) {
   const busy = tracked.some((t) => t.active && (
-    t.kind === 'repo' || !t.view || nowMs - (t.view.lastActivityMs ?? t.createdMs) < BUSY_WINDOW_MS
-    || t.view.ci === 'pending' || t.view.state === 'question'));
+    t.kind === 'repo' || nowMs - (t.view?.lastActivityMs ?? t.createdMs) < BUSY_WINDOW_MS
+    || t.view?.ci === 'pending' || t.view?.state === 'question'));
   return busy ? POLL_MS : SLOW_POLL_MS;
 }
 export const IDLE_MS = Number(setting('IDLE_MS')) || 15 * 60_000; // env override
@@ -80,6 +83,14 @@ export function parseFlags(argv) {
 
 const str = (v) => (typeof v === 'string' ? v : '');
 
+function numberFlag(flags, key, fallback) {
+  const raw = flags[key] ?? fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0 || String(raw).trim() === '') throw new Error(`--${key} must be a number, 0 or more`);
+  return n;
+}
+const settleMsOf = (flags) => Math.min(numberFlag(flags, 'settle-sec', 60), 600) * 1000;
+
 export function accountName(configDir) {
   // Either separator on every OS: the same name whether the path came from Windows or POSIX.
   const base = String(configDir || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
@@ -96,10 +107,32 @@ function git(cwd, args) {
   }
 }
 
-export function ghSlug(remote) {
-  const m = String(remote).match(/github\.com[:/]([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/);
-  return m ? m[1] : '';
+// The host an ssh alias stands for (git@work:owner/name with a Host block in ~/.ssh/config); '' when ssh cannot say.
+function sshHostname(host) {
+  if (!/^\w[\w.-]*$/.test(host)) return '';
+  try {
+    const out = execFileSync(resolveExe('ssh'), ['-G', host], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, cwd: safeCwd() });
+    return /^hostname (\S+)/m.exec(out)?.[1] ?? '';
+  } catch {
+    return '';
+  }
 }
+
+const GITHUB_HOST = /^(?:(?:ssh|www)\.)?github\.com$/i;
+const REMOTE_RE = /^(?:([a-z][a-z\d+.-]*):\/\/)?(?:[^@/\s]*@)?([^@:/\s]{2,})(?::\d+(?=\/))?([:/])\/?([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i;
+
+// owner/name of a GitHub remote, else ''. Also through ssh: an alias (github.com-work, or any Host of ~/.ssh/config).
+export function ghSlug(remote, { hostname = sshHostname } = {}) {
+  // A download mirror puts its own address in front: https://mirror.example/https://github.com/o/n.
+  const direct = String(remote).trim().replace(/^https?:\/\/\S+?\/(?=https?:\/\/)/i, '');
+  const [, scheme, host, sep, slug] = REMOTE_RE.exec(direct) ?? [];
+  if (!slug) return '';
+  if (GITHUB_HOST.test(host)) return slug;
+  const ssh = scheme ? /ssh/i.test(scheme) : sep === ':';
+  return ssh && (/^github\.com-[\w.-]+$/i.test(host) || GITHUB_HOST.test(hostname(host))) ? slug : '';
+}
+
+export const originOf = (cwd) => git(cwd, ['remote', 'get-url', 'origin']);
 
 export function caller(env = process.env, cwd = process.cwd()) {
   const repoRoot = git(cwd, ['rev-parse', '--show-toplevel']) || cwd;
@@ -110,7 +143,7 @@ export function caller(env = process.env, cwd = process.cwd()) {
     // Which Claude config started it, so a later `answer` can message the cloud session as the same account.
     ...(env.CLAUDE_CONFIG_DIR ? { configDir: env.CLAUDE_CONFIG_DIR } : {}),
     repoRoot,
-    gh: ghSlug(git(cwd, ['remote', 'get-url', 'origin'])),
+    gh: ghSlug(originOf(cwd)),
   };
 }
 
@@ -183,7 +216,7 @@ export function dismiss(p, { id, repo, pr }, nowMs = Date.now()) {
 }
 
 export function untrack(p, id) {
-  return withLock(p, () => {
+  const done = withLock(p, () => {
     const list = readJson(p.tracked, []);
     const t = list.find((x) => x.id === id);
     if (!t) return false;
@@ -193,6 +226,8 @@ export function untrack(p, id) {
     writeJson(p.tracked, list, { backup: true });
     return true;
   });
+  if (done) refreshState(p);
+  return done;
 }
 
 // Every track the session owns gets its current pid (a resumed session keeps its id, not its pid).
@@ -208,8 +243,8 @@ export function refreshOwnerPid(p, me) {
 }
 
 export const HEARTBEAT_MS = 30_000;
-// Longer than any single poll step (a gh call times out at 60 s, the release git fetch at 120 s); the daemon also beats
-// between gh calls, so a slow poll never looks like a dead hub and never lets a second one start.
+// Longer than any single poll step (a gh call may take GH_AUTH_TIMEOUT_MS, the release git fetch 120 s); the daemon also
+// beats between gh calls, so a slow poll never looks like a dead hub and never lets a second one start.
 export const HUB_STALE_MS = 10 * HEARTBEAT_MS;
 // The hub counts as running only while its pid lives AND it wrote a heartbeat lately: a pid left by a crash or a
 // reboot may now belong to another process.
@@ -238,6 +273,8 @@ function queueFile(p, sessionId) {
 }
 
 const QUEUE_MAX = 500;
+// `toastDue` is the hub's own mark on a queued event (see notifyUnread): never part of what a session gets.
+const handOut = (events) => events.map(({ toastDue, ...e }) => e);
 
 // Call inside withLock. Past QUEUE_MAX the oldest news that needs nobody (isInfoEvent) goes first, then the oldest
 // non-urgent events; urgent ones (questions, merges) never do.
@@ -285,7 +322,7 @@ export function peekQueue(p, sessionId, { nowMs = Date.now(), settleMs = 60_000 
     const d = due(q, nowMs, settleMs);
     if (!d?.due) return d;
     writeJson(file, []);
-    return { events: q };
+    return { events: handOut(q) };
   });
 }
 
@@ -311,7 +348,7 @@ export function takeOwn(p, sessionId, { nowMs = Date.now(), settleMs = 60_000, h
     const own = q.filter((e) => !kept(e));
     const d = due(own, nowMs, settleMs);
     if (!d?.due && !again.length) return d;
-    const events = [...again, ...(d?.due ? own : [])];
+    const events = [...again, ...(d?.due ? handOut(own) : [])];
     if (d?.due) writeJson(file, q.filter(kept));
     if (hold) writeJson(heldFile(p, sessionId), { heldMs: nowMs, events: held && !again.length ? [...(held.events ?? []), ...events] : events });
     return { events };
@@ -331,9 +368,9 @@ export function ownsActive(p, sessionId) {
 }
 
 function cmdWait(p, flags, { now = Date.now, nap = sleep, out = console.log } = {}) {
+  const maxMs = Math.min(numberFlag(flags, 'max-min', 240), 1440) * 60_000;
+  const settleMs = settleMsOf(flags);
   const me = caller();
-  const maxMs = Math.min(Number(flags['max-min'] ?? 240), 1440) * 60_000;
-  const settleMs = Math.min(Number(flags['settle-sec'] ?? 60), 600) * 1000;
   const waiterFile = waiterFileOf(p, me.sessionId, process.pid);
   writeJson(waiterFile, { ...me, waiterPid: process.pid, since: now() });
   markWaiting(p, me.sessionId, true);
@@ -386,8 +423,8 @@ function cmdWaitBegin(p, flags) {
 // Prints one JSON line: events / settling (with how long to sleep) / nothing-tracked; prints nothing when idle.
 function cmdWaitTake(p, flags) {
   const me = caller();
-  const settleMs = Math.min(Number(flags['settle-sec'] ?? 60), 600) * 1000;
-  const since = Number(flags.since ?? 0) * 1000;
+  const settleMs = settleMsOf(flags);
+  const since = numberFlag(flags, 'since', 0) * 1000;
   ensureHub(p);
   const got = peekQueue(p, me.sessionId, { settleMs });
   if (got?.events) { console.log(JSON.stringify({ status: 'events', count: got.events.length, events: got.events })); return; }
@@ -404,7 +441,7 @@ function cmdTake(p, flags) {
   // Run by the session's own process (its pid, as with wait-begin): a resumed session keeps its tracks, never handed
   // to another session or toasted as gone while it is open.
   if (!me.sessionId.startsWith('manual-')) refreshOwnerPid(p, me);
-  const settleMs = Math.min(Number(flags['settle-sec'] ?? 60), 600) * 1000;
+  const settleMs = settleMsOf(flags);
   if (flags.ack) { ackHeld(p, me.sessionId); console.log(JSON.stringify({ status: 'acked' })); return; }
   const got = takeOwn(p, me.sessionId, { settleMs, hold: Boolean(flags.hold) });
   if (got?.events) console.log(JSON.stringify({ status: 'events', count: got.events.length, events: got.events }));
@@ -419,12 +456,21 @@ function cmdWaitEnd(p, flags) {
   if (flags.timeout) console.log(JSON.stringify({ status: 'timeout', waited_min: Number(flags.timeout) }));
 }
 
+const PLAIN_ERRORS = {
+  'no-gh': 'the GitHub CLI (gh) was not found; install it from https://cli.github.com',
+  login: 'GitHub refused the login; run gh auth login',
+  offline: 'GitHub cannot be reached right now; the hub keeps trying',
+};
+const plainError = (message) => PLAIN_ERRORS[errorKind(message)] ?? String(message).split('\n')[0];
+
 function cmdStatus(p, flags) {
   const state = readJson(p.state, { rows: [] }, { cache: true });
   const hub = hubAlive(p);
   if (flags.json) { console.log(JSON.stringify({ hub, ...state })); return; }
-  console.log(`cloud-pilot hub: ${hub ? `running (pid ${hub.pid})` : 'not running'} · updated ${state.updatedMs ? new Date(state.updatedMs).toLocaleTimeString() : '-'}`);
-  if (state.errors && Object.keys(state.errors).length) console.log(`Errors: ${JSON.stringify(state.errors)}`);
+  const at = state.updatedMs ? new Date(state.updatedMs) : null;
+  const updated = at ? (at.toDateString() === new Date().toDateString() ? at.toLocaleTimeString() : at.toLocaleString()) : '-';
+  console.log(`cloud-pilot hub: ${hub ? `running (pid ${hub.pid})` : 'not running'} · updated ${updated}`);
+  for (const [repo, message] of Object.entries(state.errors ?? {})) console.log(`Error: ${repo}: ${plainError(message)}`);
   for (const r of state.rows ?? []) {
     console.log(`${r.active ? '*' : '-'} ${String(r.account).padEnd(7)} ${r.repo.padEnd(34)} ${(r.branch || (r.kind === 'repo' ? '(whole repo)' : '(no branch)')).padEnd(30)} ${r.detail ?? ''}  ${r.url ?? ''}`);
   }
@@ -460,12 +506,26 @@ export function writeState(p, extra = {}, nowMs = Date.now(), aliveFn = isAlive)
   // News that needs nobody (isInfoEvent) waits on purpose: it is not counted as unread.
   const queued = Object.fromEntries(owners.map((sid) => [sid, readJson(queueFile(p, sid), [], { cache: true }).filter((e) => !isInfoEvent(e)).length]).filter(([, n]) => n > 0));
   const waiting = [...new Set(liveWaiters(p, aliveFn).map((w) => w.sessionId))];
-  const accounts = setAsideAccounts(p);
+  const accounts = setAsideAccounts(p, nowMs);
   writeJson(p.state, { updatedMs: nowMs, rows, waiting, queued, ...(Object.keys(accounts).length ? { accounts } : {}), ...extra });
 }
 
+// After a client changed the tracks: the table follows at once, not only at the hub's next poll (there may be no hub).
+export function refreshState(p) {
+  try {
+    withLock(p, () => {
+      const { hub, errors } = readJson(p.state, {}, { cache: true }) ?? {};
+      writeState(p, { ...(hub ? { hub } : {}), ...(errors ? { errors } : {}) });
+    });
+  } catch { /* the hub's next poll writes it */ }
+}
+
 export const ERROR_STREAK = 3; // consecutive failed polls of a repo before its owners get an "error" event
-export const ERROR_GIVE_UP_MS = 24 * 3600_000; // continuous errors this long end the track
+export const ERROR_GIVE_UP_MS = 24 * 3600_000; // this long of polls answered "no access" or "gone" ends the track
+// Any other trouble (offline, gh missing or signed out) ends a track once its local session has been gone this long of
+// failing polls: nobody is left to fix it. A repo track then parks after PARK_REPO_AFTER_MS, as it does when GitHub answers.
+export const ERROR_ALONE_MS = OPEN_PR_ABANDON_MS;
+const ERROR_GAP_MAX_MS = 2 * SLOW_POLL_MS; // one failed poll counts for at most this: a sleep or shutdown is not failing time
 export const TOAST_EVERY_MS = 3600_000; // at most one toast per track per hour (questions excepted)
 // An owner whose process runs but that has left an urgent event unread this long is not listening (a session with no
 // waiter and no kit-cloud, a non-interactive claude -p, a reused pid): its events go to an heir or the person instead.
@@ -483,6 +543,7 @@ export function ownerDeaf(p, t, nowMs = Date.now()) {
   const ats = q.filter((e) => e.urgent && !isInfoEvent(e) && (ASK_KINDS.has(e.kind) || e.handed_over || !found.has(e.trackId))).map((e) => e.at).filter(Number.isFinite);
   return ats.length > 0 && nowMs - Math.min(...ats) >= DEAF_MS;
 }
+export const PUSH_PROOF_MS = 24 * 3600_000; // a push this recent shows that the account's GitHub connection works
 export const PARK_REPO_AFTER_MS = 12 * 3600_000; // a repo track with nobody alive this long stops (no endless polling)
 
 // Call inside withLock: deliver a track's events (owner, heir, or orphaned + a rate-limited toast).
@@ -490,30 +551,70 @@ function deliver(p, t, events, waiters, { nowMs, aliveFn, notify, alert, env, se
   const deaf = ownerDeaf(p, t, nowMs);
   const dest = route(t, waiters, aliveFn, { deaf, sessionOf });
   const handed = Boolean(dest.newOwner) && handOver(p, t, dest.newOwner, nowMs);
-  enqueue(p, dest.to, events.map((e) => ({ ...e, at: nowMs, account: t.owner?.account, ...(handed ? { handed_over: true } : {}) })));
-  log(p, `events ${t.id} -> ${dest.to}: ${events.map((e) => e.kind).join(',')}`);
   // Phone / command alerts (opt-in, see alerts.mjs): started now, never waited for, never fail the delivery. News that
   // needs nobody (isInfoEvent) alerts no one.
   const wake = events.filter((e) => !isInfoEvent(e));
   try { if (wake.length) alert(wake, { env, log: (line) => log(p, line) }); } catch (err) { log(p, `alert failed: ${String(err?.message ?? err).slice(0, 200)}`); }
-  // A question is never held back by the hourly limit: one toast for a conflict must not hide the question after it.
   const ask = events.find((e) => ASK_KINDS.has(e.kind));
+  let shown = false;
   if (dest.orphaned) {
     t.orphanedSinceMs ??= nowMs;
-    const urgent = wake.some((e) => e.urgent);
-    if (urgent && t.notify !== false && (ask || nowMs - (t.lastToastMs ?? 0) >= TOAST_EVERY_MS)) {
-      t.lastToastMs = nowMs;
-      const first = ask ?? wake.find((e) => e.urgent) ?? wake[0];
-      const why = deaf ? 'its local session is not reading cloud news' : 'its local session has ended';
-      const sid = String(t.owner?.sessionId ?? '');
-      const todo = inheritable(t) || !sid ? 'open Claude to handle it' : `resume that Claude session (${sid.slice(0, 8)}) to handle it`;
-      notify('cloud-pilot', `${t.repo} ${t.branch || ''}: ${toastWhat(first)}${events.length > 1 ? ` (+${events.length - 1})` : ''} - ${why}; ${todo}`);
-    }
+    shown = wake.some((e) => e.urgent) && toastUnread(t, events, { nowMs, notify, deaf });
   } else {
     delete t.orphanedSinceMs;
     // A live session got the reminder too; the person, who may be away from it, gets a toast as well.
-    if (ask?.kind === 'question_waiting' && t.notify !== false) notify('cloud-pilot', `${t.repo} ${t.branch || ''}: ${toastWhat(ask)}`);
+    if (ask?.kind === 'question_waiting' && t.notify !== false) { notify('cloud-pilot', `${t.repo} ${t.branch || ''}: ${toastWhat(ask)}`); shown = true; }
   }
+  // Nobody was told on the desktop yet: notifyUnread does it if the session leaves the event unread. Not for news of a
+  // branch a watch found by itself, which waits on purpose (ownerDeaf).
+  const due = (e) => !shown && e.urgent && !isInfoEvent(e) && t.notify !== false && (!t.discoveredBy || t.claimed || handed || ASK_KINDS.has(e.kind));
+  enqueue(p, dest.to, events.map((e) => ({ ...e, at: nowMs, account: t.owner?.account, ...(handed ? { handed_over: true } : {}), ...(due(e) ? { toastDue: true } : {}) })));
+  log(p, `events ${t.id} -> ${dest.to}: ${events.map((e) => e.kind).join(',')}`);
+}
+
+// Tells the person about events no session reads, at most once an hour per track; a question is never held back by that
+// limit (a toast for a conflict must not hide the question after it). Returns whether a toast was shown.
+function toastUnread(t, events, { nowMs, notify, deaf }) {
+  const ask = events.find((e) => ASK_KINDS.has(e.kind));
+  if (t.notify === false || (!ask && nowMs - (t.lastToastMs ?? 0) < TOAST_EVERY_MS)) return false;
+  t.lastToastMs = nowMs;
+  const first = ask ?? events.find((e) => e.urgent && !isInfoEvent(e)) ?? events[0];
+  const why = deaf ? 'its local session is not reading cloud news' : 'its local session has ended';
+  const sid = String(t.owner?.sessionId ?? '');
+  const todo = inheritable(t) || !sid ? 'open Claude to handle it' : `resume that Claude session (${sid.slice(0, 8)}) to handle it`;
+  notify('cloud-pilot', `${t.repo} ${t.branch || ''}: ${toastWhat(first)}${events.length > 1 ? ` (+${events.length - 1})` : ''} - ${why}; ${todo}`);
+  return true;
+}
+
+// Urgent events still in a queue that nobody was told about: a toast once their session has ended or has left them
+// unread for DEAF_MS. Run from the daemon loop, not from a poll: after `merged` there may be nothing left to poll.
+// Returns how many still wait for their toast (the hub does not exit before that is 0).
+export function notifyUnread(p, { nowMs = Date.now(), notify = toast, aliveFn = isAlive, sessionOf = sessionOfPid } = {}) {
+  return withLock(p, () => {
+    const list = readJson(p.tracked, []);
+    const waiters = liveWaiters(p, aliveFn);
+    let left = 0;
+    let told = false;
+    for (const file of listJson(p.queues)) {
+      const q = readJson(file, [], { cache: true });
+      if (!Array.isArray(q) || !q.some((e) => e?.toastDue)) continue;
+      let changed = false;
+      for (const id of new Set(q.filter((e) => e.toastDue).map((e) => e.trackId))) {
+        const mine = q.filter((e) => e.toastDue && e.trackId === id);
+        const t = list.find((x) => x.id === id);
+        let settled = !t || t.notify === false || t.view?.state === 'untracked'; // nobody wants it told, or it is long over
+        if (!settled) {
+          const gone = route(t, waiters, aliveFn, { sessionOf }).orphaned;
+          settled = (gone || nowMs - Math.min(...mine.map((e) => e.at ?? nowMs)) >= DEAF_MS) && toastUnread(t, mine, { nowMs, notify, deaf: !gone });
+          told ||= settled;
+        }
+        if (settled) { for (const e of mine) delete e.toastDue; changed = true; } else left += mine.length;
+      }
+      if (changed) writeJson(file, q);
+    }
+    if (told) writeJson(p.tracked, list, { backup: true });
+    return left;
+  });
 }
 
 // Call inside withLock: the track gets its new owner; a new session also gets what was queued for the old one.
@@ -570,15 +671,27 @@ export function pollOnce(p, {
     } catch (err) {
       errors[repo] = String(err.message).slice(0, 300);
       log(p, `poll ${repo} failed: ${errors[repo]}`);
+      const kind = errorKind(errors[repo]);
+      const offline = kind === 'offline'; // passes by itself and says nothing of the repository: only state.json shows it
       withLock(p, () => { // after ERROR_STREAK failures in a row the owners hear it once
         const list = readJson(p.tracked, []);
         for (const t of list.filter((x) => x.active && x.repo === repo)) {
-          t.memo = { ...(t.memo ?? {}), errStreak: (t.memo?.errStreak ?? 0) + 1, errSinceMs: t.memo?.errSinceMs ?? nowMs };
+          const m = t.memo ?? {};
+          const failed = Math.min(nowMs - (m.errLastMs ?? nowMs), ERROR_GAP_MAX_MS);
+          const alone = route(t, waiters, aliveFn, { sessionOf }).orphaned;
+          t.memo = {
+            ...m, errLastMs: nowMs, errAloneMs: alone ? (m.errAloneMs ?? 0) + failed : 0,
+            ...(offline ? {} : { errStreak: (m.errStreak ?? 0) + 1, errForMs: (m.errForMs ?? 0) + (kind === 'denied' ? failed : 0) }),
+          };
           // A branch the watch found by itself was never asked for: its trouble shows in the band, not as a toast.
-          if (t.memo.errStreak === ERROR_STREAK && !t.discoveredBy) deliver(p, t, [{ kind: 'error', urgent: true, repo, branch: t.branch || undefined, url: t.url || undefined, trackId: t.id, message: errors[repo] }], waiters, ctx);
-          if (nowMs - t.memo.errSinceMs >= ERROR_GIVE_UP_MS) { // a deleted repo is not polled forever
+          if (!offline && t.memo.errStreak === ERROR_STREAK && !t.discoveredBy) deliver(p, t, [{ kind: 'error', urgent: true, repo, branch: t.branch || undefined, url: t.url || undefined, trackId: t.id, message: errors[repo] }], waiters, ctx);
+          if (t.kind === 'repo' && t.memo.errAloneMs >= PARK_REPO_AFTER_MS) {
             t.active = false; t.endedMs = nowMs;
-            t.view = { ...(t.view ?? {}), state: 'error', detail: `stopped: GitHub unreadable for ${Math.round(ERROR_GIVE_UP_MS / 3600000)} h` };
+            t.view = { ...(t.view ?? {}), state: 'parked', detail: 'stopped: no local session is watching' };
+          } else if (t.memo.errForMs >= ERROR_GIVE_UP_MS || t.memo.errAloneMs >= ERROR_ALONE_MS) { // a deleted repo is not polled forever
+            const limit = t.memo.errForMs >= ERROR_GIVE_UP_MS ? ERROR_GIVE_UP_MS : ERROR_ALONE_MS;
+            t.active = false; t.endedMs = nowMs;
+            t.view = { ...(t.view ?? {}), state: 'error', detail: `stopped: GitHub unreadable for ${Math.round(limit / 3600000)} h` };
             if (!t.discoveredBy) deliver(p, t, [{ kind: 'error', urgent: true, final: true, repo, branch: t.branch || undefined, url: t.url || undefined, trackId: t.id, message: `${errors[repo]} (tracking stopped)` }], waiters, ctx);
           }
         }
@@ -587,9 +700,12 @@ export function pollOnce(p, {
       continue;
     }
     try {
+      if (adoptSessionBranch(p, repo, now, nowMs).length) tracks = readJson(p.tracked, []).filter((t) => t.active && t.repo === repo);
+    } catch (err) { log(p, `adopt ${repo} failed: ${String(err.message).slice(0, 200)}`); }
+    try {
       if (claimSiblings(p, repo, now, nowMs).length) tracks = readJson(p.tracked, []).filter((t) => t.active && t.repo === repo);
     } catch (err) { log(p, `claim ${repo} failed: ${String(err.message).slice(0, 200)}`); }
-    // Follow-ups sent by cloud-pilot nudge: the asks before them count as handled (events.mjs openAsks).
+    // Tracks the local session dismissed: their asks before that count as handled (events.mjs openAsks).
     let handled = {};
     try { handled = readJson(p.handled, {}) ?? {}; } catch { handled = {}; }
     for (const t0 of tracks) {
@@ -603,30 +719,29 @@ export function pollOnce(p, {
         const account = t.owner?.account;
         const noPush = r.events.find((e) => e.kind === 'no-push');
         if (account && noPush) {
-          // Another session of the same account pushed since this one started: the account reaches GitHub, so this
+          // Another session of the same account pushed within PUSH_PROOF_MS: the account reaches GitHub, so this
           // silence is something else (a late first push, a prompt on its page) and the account is not set aside.
           const proof = list.find((x) => x.id !== t.id && !x.discoveredBy && x.owner?.account === account && x.memo?.sawBranch
-            && (x.view?.pushedMs ?? 0) > t.createdMs);
+            && nowMs - (x.view?.pushedMs ?? 0) < PUSH_PROOF_MS);
           if (!proof && setAside(p, account, { repo: t.repo, branch: t.branch, url: t.url, title: trackTitle(t) ?? t.title, trackId: t.id }, nowMs)) {
             log(p, `account ${account} set aside: ${t.repo} ${t.branch} pushed nothing`);
           }
-          const aside = Boolean(setAsideOf(p, account));
+          const aside = Boolean(setAsideOf(p, account, nowMs));
           noPush.account_set_aside = aside;
-          if (aside) noPush.note += ` Account ${account} is set aside: cloud-pilot start refuses it until one of its sessions pushes, or until the person reconnects GitHub and runs cloud-pilot account --ok ${account}. Do not start this task in the cloud again.`;
+          if (aside) noPush.note += ` Account ${account} is set aside: cloud-pilot start refuses it until one of its sessions pushes, until the person reconnects GitHub and runs cloud-pilot account --ok ${account}, or for ${ASIDE_MS / 3600_000} h. Do not start this task in the cloud again meanwhile.`;
         }
         // Level-triggered: any push by a session of a set-aside account, after it was set aside, brings it back.
         const pushedMs = Math.max(now.branches?.[t.branch]?.exists ? (now.branches[t.branch].tipMs ?? 0) : 0, now.prs?.[t.branch]?.updatedMs ?? 0);
         if (r.memo.sawBranch && pushedMs) r.view = { ...r.view, pushedMs };
-        const entry = account && !t.discoveredBy ? setAsideOf(p, account) : null;
-        if (entry && r.memo.sawBranch && pushedMs > (entry.sinceMs ?? Infinity) && clearAside(p, account)) {
+        const entry = account && !t.discoveredBy ? setAsideOf(p, account, nowMs) : null;
+        if (entry && r.memo.sawBranch && pushedMs > (entry.sinceMs ?? Infinity) && clearAside(p, account, nowMs)) {
           log(p, `account ${account} back: ${t.repo} ${t.branch} pushed`);
         }
-        t.memo = { ...r.memo, errStreak: 0, errSinceMs: null };
+        t.memo = { ...r.memo, errStreak: 0, errForMs: 0, errAloneMs: 0, errLastMs: null };
         t.view = r.view;
         // A question still unanswered is told again, to the session and the person, until it is answered.
         const remind = r.active ? askReminder(t, nowMs) : null;
         if (remind) r.events.push(remind);
-        t.lastPolledMs = nowMs;
         if (!r.active) { t.active = false; t.endedMs = nowMs; }
         if (r.events.length) {
           // A failed CI or a merge conflict of a branch track goes back to the session that made the PR (at most twice
@@ -720,6 +835,33 @@ export function adoptBranches(p, api, repo, tracks, nowMs = Date.now()) {
     });
   }
   return adopted;
+}
+
+// A session tracked by its link only (its brief named no branch, or `track --url`): once a PR's body carries that link
+// (poll.mjs keeps such a PR), the track follows the PR's branch. When another track already follows it, this one ends.
+// Only a PR that is open or was opened since: one finished before is the session's earlier task, not what is followed.
+export function adoptSessionBranch(p, repo, now, nowMs = Date.now()) {
+  const lower = repo.toLowerCase();
+  if (!Object.values(now?.prs ?? {}).some((pr) => pr.sessionId)) return [];
+  return withLock(p, () => {
+    const list = readJson(p.tracked, []);
+    const done = [];
+    for (const me of list) {
+      const sid = me.active && me.kind === 'branch' && !me.branch && me.repo.toLowerCase() === lower ? sessionIdOf(me.url) : null;
+      if (!sid) continue;
+      const found = Object.entries(now.prs).filter(([, pr]) => pr.sessionId === sid && (pr.state === 'open' || toMsOf(pr.createdAt) >= me.createdMs - TRACK_GRACE_MS))
+        .sort(([, a], [, b]) => Number(b.state === 'open') - Number(a.state === 'open') || b.number - a.number)[0]?.[0];
+      if (!found) continue;
+      const twin = list.find((x) => x !== me && x.active && x.kind === 'branch' && x.repo.toLowerCase() === lower && x.branch === found);
+      const [stays, ends] = twin && (!twin.discoveredBy || twin.claimed) ? [twin, me] : [me, twin];
+      if (stays === me) me.branch = found;
+      if (ends) { ends.active = false; ends.endedMs = nowMs; ends.view = { ...(ends.view ?? {}), state: 'adopted', detail: `followed by track ${stays.id}` }; }
+      done.push(me.id);
+      log(p, `track ${me.id}: its session's PR is on ${found}; ${stays === me ? 'following it' : `track ${stays.id} already does`}`);
+    }
+    if (done.length) writeJson(p.tracked, list, { backup: true });
+    return done;
+  });
 }
 
 // Watch-only repo tracks: each claude/* branch that appeared since the last look becomes a branch track owned by the
@@ -860,24 +1002,34 @@ function heartbeat(p, startedMs, nowMs = Date.now()) {
   writeJson(p.pid, { pid: process.pid, startedMs, heartbeatMs: nowMs, script: fileURLToPath(import.meta.url) });
 }
 
+// The key that signs answers: CLOUD_PILOT_ASK_PUBLIC_KEY, else the public file `channel keygen` wrote (never the private
+// key, which the hub has no use for). null: no key, every question counts as unanswered.
+export function hubPublicKey(env = process.env) {
+  try {
+    return loadPublicKey(setting('ASK_PUBLIC_KEY', env) || publicKeyPath(env), { fingerprint: setting('ASK_KEY_FINGERPRINT', env) ?? '' });
+  } catch {
+    return null;
+  }
+}
+
 // Async so that between polls the event loop runs: phone alerts, autofix sends and their timeouts are promises and
 // timers, which a synchronous sleep would freeze. Each poll itself is still one synchronous pass.
-async function cmdDaemon(p) {
+// tickMs, now, poll: for tests.
+export async function cmdDaemon(p, { tickMs = TICK_MS, now = Date.now, poll = pollOnce } = {}) {
   if (hubAlive(p)) return;
-  const startedMs = Date.now();
-  heartbeat(p, startedMs);
+  const startedMs = now();
+  heartbeat(p, startedMs, startedMs);
   // Two starts at once both wrote the pid file: the last writer wins, the other leaves before doing anything.
   sleep(200 + Math.floor(Math.random() * 300));
   if (readJson(p.pid, null, { cache: true })?.pid !== process.pid) return;
   log(p, `hub started pid ${process.pid}`);
-  let publicKey = null;
-  try { publicKey = loadPublicKey(); } catch { /* no key: every ask counts as pending */ }
   const tokenFor = makeTokenFor(); // each repo read with its owner's gh login when gh holds it
   let nextPoll = 0;
   let idleSince = null;
-  let trackedMtime = 0;
+  let looked = new Set(); // tracks of the last poll, failed or not: only one that is not here gets an early look
   let lastBeat = startedMs;
-  const beat = () => { const t = Date.now(); if (t - lastBeat >= HEARTBEAT_MS) { heartbeat(p, startedMs, t); lastBeat = t; } };
+  let lastUnread = 0;
+  const beat = () => { const t = now(); if (t - lastBeat >= HEARTBEAT_MS) { heartbeat(p, startedMs, t); lastBeat = t; } };
   try {
     for (;;) {
       try {
@@ -888,20 +1040,21 @@ async function cmdDaemon(p) {
           remove(`${p.dir}/stop`);
           if ((stop.at ?? 0) >= startedMs) { log(p, 'stop requested'); return; } // an old stop file never kills a new hub
         }
-        const nowMs = Date.now();
+        const nowMs = now();
         if (nowMs - lastBeat >= HEARTBEAT_MS) { heartbeat(p, startedMs, nowMs); lastBeat = nowMs; }
         const active = readJson(p.tracked, []).filter((t) => t.active);
         const waiters = liveWaiters(p);
         if (!active.length && !waiters.length) {
           idleSince ??= nowMs;
-          if (nowMs - idleSince >= IDLE_MS) { log(p, 'idle: exiting'); return; }
+          // Not while an unread event still waits for its desktop notification: nobody else would show it.
+          if (nowMs - idleSince >= IDLE_MS && !notifyUnread(p, { nowMs })) { log(p, 'idle: exiting'); return; }
         } else idleSince = null;
-        const mtime = existsSync(p.tracked) ? statSync(p.tracked).mtimeMs : 0;
-        if (mtime !== trackedMtime && active.some((t) => !t.lastPolledMs)) nextPoll = Math.min(nextPoll, nowMs + 3000); // a new track: look soon
-        trackedMtime = mtime;
+        if (nowMs - lastUnread >= HEARTBEAT_MS) { lastUnread = nowMs; notifyUnread(p, { nowMs }); }
+        if (active.some((t) => !looked.has(t.id))) nextPoll = Math.min(nextPoll, nowMs + 3000); // a new track: look soon
         if (active.length && nowMs >= nextPoll) {
+          looked = new Set(active.map((t) => t.id));
           const api = makeApi(p.etags, { tokenFor, onCall: beat });
-          const res = pollOnce(p, { api, publicKey, nowMs });
+          const res = poll(p, { api, publicKey: hubPublicKey(), nowMs }); // read each time: a key made later counts at once
           const interval = nextInterval(readJson(p.tracked, []), nowMs);
           writeState(p, { hub: { pid: process.pid, polledMs: nowMs, intervalMs: interval, api: api.stats, waiters: res.waiters }, errors: res.errors });
           nextPoll = nowMs + interval;
@@ -913,9 +1066,9 @@ async function cmdDaemon(p) {
       } catch (err) {
         // One bad pass (a busy lock, a file a scanner holds) never kills the hub: log it and go on.
         log(p, `loop error: ${String(err.stack || err).split('\n').slice(0, 4).join(' | ')}`);
-        nextPoll = Date.now() + 30_000;
+        nextPoll = now() + 30_000;
       }
-      await new Promise((resolve) => { setTimeout(resolve, TICK_MS); });
+      await new Promise((resolve) => { setTimeout(resolve, tickMs); });
     }
   } finally {
     try {
@@ -933,19 +1086,23 @@ export function main(argv, p = paths()) {
   switch (cmd) {
     case 'track': {
       const t = addTrack(p, { kind: 'branch', repo: str(flags.repo), branch: str(flags.branch), url: str(flags.url), title: str(flags.title), askAuthors: authors }, caller());
+      refreshState(p);
       ensureHub(p);
-      console.log(JSON.stringify({ ok: true, id: t.id, updated: Boolean(t.updated) }));
+      const blind = !t.branch && !sessionIdOf(t.url);
+      console.log(JSON.stringify({ ok: true, id: t.id, updated: Boolean(t.updated), ...(blind ? { warning: 'nothing to follow: give --branch claude/<slug> or --url <session link>; this track ends by itself in 15 minutes' } : {}) }));
       return;
     }
     case 'track-repo': {
       // An absolute path: the hub runs from the home folder, so a relative one would no longer mean the same folder.
       const t = addTrack(p, { kind: 'repo', repo: flags.repo, releaseTree: flags['release-tree'] ? resolve(String(flags['release-tree'])) : undefined, askAuthors: authors }, caller());
+      refreshState(p);
       ensureHub(p);
       console.log(JSON.stringify({ ok: true, id: t.id, updated: Boolean(t.updated) }));
       return;
     }
     case 'watch': {
       const t = addTrack(p, { kind: 'repo', repo: str(flags.repo), discover: true }, caller());
+      refreshState(p);
       ensureHub(p);
       console.log(JSON.stringify({ ok: true, id: t.id, updated: Boolean(t.updated) }));
       return;
@@ -960,9 +1117,13 @@ export function main(argv, p = paths()) {
     case 'doctor':
       console.log(JSON.stringify(doctor(p)));
       return;
-    case 'untrack':
-      console.log(JSON.stringify({ ok: untrack(p, String(flags.id ?? '')) }));
+    case 'untrack': {
+      const id = str(flags.id);
+      const ok = Boolean(id) && untrack(p, id);
+      if (!ok) process.exitCode = 1;
+      console.log(JSON.stringify({ ok, ...(ok ? {} : { reason: id ? `no track has the id ${id} (see cloud-pilot status --json)` : 'usage: cloud-pilot untrack --id <id> (see cloud-pilot status --json)' }) }));
       return;
+    }
     case 'dismiss': {
       const id = flags.id ? String(flags.id) : '';
       const pr = Number(flags.pr);
@@ -1016,19 +1177,32 @@ export function main(argv, p = paths()) {
   }
 }
 
-// What this machine has for the hub: Node 18+, the gh CLI and a gh login. Never prints a token.
-export function doctor(p, { exec = execFileSync, version = process.version } = {}) {
+// What this machine has for cloud-pilot: Node 18+, git, the gh CLI and its login, claude and a terminal to start it in.
+// Installs nothing, never prints a token.
+export function doctor(p, { exec = execFileSync, version = process.version, env = process.env, claude = resolveClaude(env), terminal } = {}) {
   const major = Number(/^v(\d+)/.exec(version)?.[1] ?? 0);
-  const once = (args, timeout) => { try { return { ok: true, out: String(exec(resolveExe('gh'), args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout, cwd: safeCwd() })) }; } catch (err) { return { ok: false, out: String(err?.stdout ?? '') + String(err?.stderr ?? ''), missing: err?.code === 'ENOENT', timedOut: err?.code === 'ETIMEDOUT' || (Boolean(err?.signal) && err?.status === null) }; } };
-  // gh's first start on a cold machine (fresh CI runner, Windows virus scan) can exceed 15 s: retry once with more time.
-  const run = (args) => { const r = once(args, 15000); return r.timedOut ? once(args, 60000) : r; };
-  const ver = run(['--version']);
-  const auth = ver.ok ? run(['auth', 'status']) : { ok: false };
+  const once = (exe, args, timeout) => { try { return { ok: true, out: String(exec(resolveExe(exe), args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout, cwd: safeCwd() })) }; } catch (err) { return { ok: false, out: String(err?.stdout ?? '') + String(err?.stderr ?? ''), timedOut: err?.code === 'ETIMEDOUT' || (Boolean(err?.signal) && err?.status === null) }; } };
+  // The first start on a cold machine (fresh CI runner, Windows virus scan) can exceed 15 s: retry once with more time.
+  const versionOf = (exe) => { const r = once(exe, ['--version'], 15_000); return r.timedOut ? once(exe, ['--version'], 60_000) : r; };
+  // One long try, never a kill and retry (GH_AUTH_TIMEOUT_MS). --active: another stored account's stale login is no problem here.
+  const login = () => {
+    const args = ['auth', 'status', '--hostname', 'github.com'];
+    const r = once('gh', [...args, '--active'], GH_AUTH_TIMEOUT_MS);
+    return /unknown flag/i.test(r.out) ? once('gh', args, GH_AUTH_TIMEOUT_MS) : r;
+  };
+  const ver = versionOf('gh');
+  const auth = ver.ok ? login() : { ok: false, out: '' };
   const problems = [];
   if (major < 18) problems.push(`Node ${version} is too old: install Node 18 or newer`);
-  if (!ver.ok) problems.push('the GitHub CLI (gh) is not installed: https://cli.github.com');
+  if (!versionOf('git').ok) problems.push('git was not found: install it from https://git-scm.com');
+  if (!ver.ok) problems.push(ver.timedOut ? 'gh is slow to answer: try again in a moment' : 'the GitHub CLI (gh) is not installed: https://cli.github.com');
+  else if (auth.timedOut) problems.push('gh is slow to answer: try again in a moment');
+  else if (!auth.ok && isOffline(auth.out)) problems.push('GitHub cannot be reached right now: check the connection (your gh login may be fine)');
   else if (!auth.ok) problems.push('gh is not signed in: run gh auth login');
-  return { ok: problems.length === 0, node: version, gh: ver.ok ? (/gh version ([\w.-]+)/.exec(ver.out)?.[1] ?? 'unknown') : null, ghSignedIn: Boolean(auth.ok), dir: p.dir, running: Boolean(hubAlive(p)), problems };
+  if (claude.error) problems.push(claude.error);
+  const pty = terminal ?? checkTerminal({ env });
+  if (!pty.ok) problems.push(pty.problem);
+  return { ok: problems.length === 0, node: version, gh: ver.ok ? (/gh version ([\w.-]+)/.exec(ver.out)?.[1] ?? 'unknown') : null, ghSignedIn: Boolean(auth.ok), claude: claude.path ?? null, terminal: pty.ok, dir: p.dir, running: Boolean(hubAlive(p)), problems };
 }
 
 // Run as a script (also through a symlink, a relative path or another drive-letter case on Windows).

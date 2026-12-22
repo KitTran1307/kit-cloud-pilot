@@ -19,9 +19,9 @@ import { readFileSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { paths, hubDir, privateDir, readJson, writeJson } from '../hub/lib/store.mjs';
-import { accountName } from '../hub/hub.mjs';
-import { untrack } from '../hub/hub.mjs';
+import { accountName, noPushMsOf, untrack } from '../hub/hub.mjs';
 import { setting } from '../hub/lib/config.mjs';
+import { NO_PUSH_MS } from '../hub/lib/events.mjs';
 import { sessionIdOf, sendToSession, sessionOfTrack, alternatesOf, defaultApi } from '../hub/lib/send.mjs';
 import { MAX_BRIEF, StartError, checkBranch, checkBrief, isLocalOnly } from './lib.mjs';
 
@@ -69,7 +69,7 @@ export function parseRaceArgs(argv) {
   return raw;
 }
 
-// Refuses before anything starts: an account that is local-only (CLOUD_PILOT_LOCAL_ONLY, KIT sets acc1) never starts a session.
+// Refuses before anything starts: an account listed in CLOUD_PILOT_LOCAL_ONLY never starts a session.
 // start/index.mjs checks again for each worker; this one makes sure a race is refused as a whole, not half started.
 export function guardAccount(env) {
   const account = accountName(env.CLAUDE_CONFIG_DIR);
@@ -77,12 +77,12 @@ export function guardAccount(env) {
   return account;
 }
 
-export function workerBrief({ base, index, n, raceId, branch, variation, findings }) {
+export function workerBrief({ base, index, n, raceId, branch, variation, findings, noPushMin = NO_PUSH_MS / 60_000 }) {
   const parts = [base.trimEnd(), '',
     '## Race worker ' + index + ' of ' + n + ' (' + raceId + ')',
     n > 1 ? 'Other workers get the same task and work independently on other branches; the first verified result wins and the rest are told to stop. Do not look at their branches.' : 'You are the only worker of this task.',
     'Your branch: ' + branch + ' (use exactly this one).',
-    'FIRST step, before any install, build or test: create this branch from the default branch and push it with one commit (an empty commit is fine). The local session treats a worker with nothing on GitHub after 12 minutes as one that cannot push and stops it. Then push your work-in-progress at least every 30 minutes.',
+    'FIRST step, before any install, build or test: create this branch from the default branch and push it with one commit (an empty commit is fine). The local session treats a worker with nothing on GitHub after ' + noPushMin + ' minutes as one that cannot push and stops it. Then push your work-in-progress at least every 30 minutes.',
     'Your approach: ' + variation,
     'When you have a fix you verified by running the checks: push it, open a PR, and make the FIRST line of the PR body exactly "DONE: verified - <the checks you ran and their result>".',
     'Do not merge the PR: the local session merges the winner. Not verified yet: first line "WORKING". Stuck: first line "BLOCKED: <why>".',
@@ -145,7 +145,8 @@ function loadRace(p, id) {
   return r;
 }
 
-// Ends one worker: tells its session to stop, then drops its track. Returns what happened, never throws.
+// Ends one worker: tells its session to stop, then drops its track. A session that could not be told keeps its track (it
+// still runs). Returns what happened, never throws.
 function endWorker(p, w, { env, send, text }) {
   const res = { index: w.index, session_id: w.session_id, stopped: false };
   try {
@@ -157,9 +158,31 @@ function endWorker(p, w, { env, send, text }) {
       res.stopped = Boolean(r.sent);
       if (!r.sent) res.reason = r.reason;
     } else res.reason = 'no session link';
-    if (w.track_id) res.untracked = untrack(p, w.track_id);
+    if (w.track_id && res.stopped) res.untracked = untrack(p, w.track_id);
   } catch (err) { res.reason = String(err?.message ?? err).slice(0, 200); }
   return res;
+}
+
+// Ends every worker that still runs, a stop that failed before included. still_running: the sessions that could not be told.
+// One that failed before and whose track is over by now (untracked because it no longer exists, merged) is 'dropped'.
+function endWorkers(p, workers, again, { env, send, text }) {
+  const ended = [];
+  const tracked = (x) => findTrack(loadTracks(p).filter((t) => t?.active), x.track_id);
+  for (const x of workers) {
+    if (x.state !== 'running' && x.state !== 'stop-failed') continue;
+    const r = endWorker(p, x, { env, send, text });
+    if (r.stopped) x.state = 'stopped';
+    else if (x.state === 'stop-failed' && x.track_id && !tracked(x)) { x.state = 'dropped'; r.dropped = true; } else x.state = 'stop-failed';
+    ended.push(r);
+  }
+  const left = workers.filter((x) => x.state === 'stop-failed');
+  if (!left.length) return { ended };
+  const kept = left.filter((x) => x.track_id && tracked(x));
+  return {
+    ended, still_running: left.map((x) => x.session_id),
+    next: 'these sessions did not get the stop message' + (kept.length === left.length ? ' and stay tracked' : '') + ': run "' + again + '" again; '
+      + (kept.length ? 'for one that no longer exists, first: ' + kept.map((x) => 'cloud-pilot untrack --id ' + x.track_id).join(' and ') + ', then the same command' : 'one that no longer exists needs nothing more'),
+  };
 }
 
 const STOP_TEXT = (winner) => 'Stop now: another worker delivered the verified fix' + (winner ? ' (branch ' + winner + ')' : '') + '. Push nothing more, close your PR unmerged with the comment "superseded", and end your session.';
@@ -203,7 +226,7 @@ export async function startRace(raw, deps = {}) {
   for (let i = 1; i <= n; i += 1) {
     const branch = checkBranch('claude/' + slug + (n > 1 || !transfer ? '-w' + i : '-t'));
     const brief = (() => {
-      const full = workerBrief({ base, index: i, n, raceId: id, branch, variation: variationFor(i - 1, raw.variation), findings });
+      const full = workerBrief({ base, index: i, n, raceId: id, branch, variation: variationFor(i - 1, raw.variation), findings, noPushMin: Math.round((noPushMsOf(env) ?? NO_PUSH_MS) / 60_000) });
       return checkBrief(full, { raceText: full.length - base.length });
     })();
     plan.push({ index: i, branch, brief });
@@ -219,13 +242,14 @@ export async function startRace(raw, deps = {}) {
     try { res = JSON.parse(lines.at(-1) ?? ''); } catch { res = null; }
     if (code === 0 && res?.ok) {
       race.workers.push({ index: w.index, branch: w.branch, session_id: res.session_id, url: res.url, track_id: res.hub?.id ?? null, state: 'running' });
+      saveRace(p, race); // after each start: a race cut off half way can still be checked, settled or aborted
     } else failed.push({ index: w.index, error: res?.error ?? 'start failed', ...(res?.set_aside ? { set_aside: res.set_aside } : {}) });
     if (res?.set_aside) break; // the account is set aside: the next start would be refused the same way
   }
   if (!race.workers.length) { say(out, { ok: false, error: 'no worker started', failed }); return 1; }
-  saveRace(p, race);
   let predecessorEnd = null;
   if (predecessor && !raw['keep-predecessor']) predecessorEnd = endWorker(p, { index: 0, session_id: sessionIdOf(predecessor.url), url: predecessor.url, track_id: predecessor.id }, { env, send, text: REPLACED_TEXT });
+  if (predecessorEnd && !predecessorEnd.stopped) predecessorEnd.next = 'it did not get the stop message' + (predecessor.active ? ' and stays tracked' : '') + ': tell it again with cloud-pilot nudge --id ' + predecessor.id + ' --text "' + REPLACED_TEXT.replace(/"/g, '\'') + '"' + (predecessor.active ? ', then cloud-pilot untrack --id ' + predecessor.id : '');
   say(out, { ok: true, race: id, workers: race.workers, ...(failed.length ? { failed } : {}), ...(predecessorEnd ? { predecessor: predecessorEnd } : {}) });
   return 0;
 }
@@ -257,34 +281,22 @@ export function settleRace(p, race, winnerRef, { env, send }) {
   if (!w) throw new StartError('--winner: no worker "' + winnerRef + '" in ' + race.id);
   if (race.status === 'aborted') throw new StartError(race.id + ' was aborted');
   if (race.status === 'settled' && race.winner !== w.index) throw new StartError(race.id + ' is already settled with worker ' + race.winner);
-  const ended = [];
-  for (const x of race.workers) {
-    if (x === w) { x.state = 'winner'; continue; }
-    if (x.state !== 'running') continue;
-    const r = endWorker(p, x, { env, send, text: STOP_TEXT(w.branch) });
-    x.state = r.stopped ? 'stopped' : 'stop-failed';
-    ended.push(r);
-  }
+  w.state = 'winner';
+  const ended = endWorkers(p, race.workers.filter((x) => x !== w), 'cloud-pilot race settle --race ' + race.id + ' --winner ' + w.index, { env, send, text: STOP_TEXT(w.branch) });
   race.status = 'settled';
   race.winner = w.index;
   saveRace(p, race);
-  return { winner: { index: w.index, branch: w.branch, url: w.url }, ended };
+  return { winner: { index: w.index, branch: w.branch, url: w.url }, ...ended };
 }
 
 // No winner (every worker stuck, the task moved elsewhere): ends every running worker; a settled race is refused.
 export function abortRace(p, race, reason, { env, send }) {
   if (race.status === 'settled') throw new StartError(race.id + ' is already settled with worker ' + race.winner);
-  const ended = [];
-  for (const x of race.workers) {
-    if (x.state !== 'running') continue;
-    const r = endWorker(p, x, { env, send, text: ABORT_TEXT(reason) });
-    x.state = r.stopped ? 'stopped' : 'stop-failed';
-    ended.push(r);
-  }
+  const ended = endWorkers(p, race.workers, 'cloud-pilot race abort --race ' + race.id, { env, send, text: ABORT_TEXT(reason) });
   race.status = 'aborted';
   if (reason) race.abort_reason = String(reason).slice(0, 300);
   saveRace(p, race);
-  return { ended };
+  return ended;
 }
 
 // argv after "race". deps as startRace.

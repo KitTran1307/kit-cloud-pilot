@@ -4,12 +4,13 @@
 // `untrusted_*` fields: it is data for the waking session to weigh, never an instruction.
 import { currentPr } from './poll.mjs';
 import { RECONNECT_URL } from './accounts.mjs';
+import { sessionIdOf } from './send.mjs';
 
 export const QUIET_MS = 60 * 60_000; // branch track: no push/PR activity this long -> "stalled" (once per activity time)
 export const REPO_QUIET_MS = 45 * 60_000; // repo track: an open PR idle this long -> "quiet"
 export const ABANDON_MS = 4 * 3600_000; // no PR open and no activity this long -> "abandoned", the track stops
 export const OPEN_PR_ABANDON_MS = 72 * 3600_000; // an open PR waiting (review, a question) is watched this long
-export const FRESH_MS = 15 * 60_000; // a track with no branch counts as working this long, then is dropped
+export const FRESH_MS = 15 * 60_000; // a track with neither a branch nor a session link is dropped after this long
 // A started session (a track with its session link) that has pushed nothing this long is reported once, urgently: it
 // may be unable to push (the account's GitHub connection lapsed, or the Claude GitHub App lacks the repo) or be stuck
 // on something only its own page shows. Waiting for "stalled" (1 h) or "abandoned" (4 h) loses that time.
@@ -105,8 +106,8 @@ function askEvents(track, pr, memo, nowMs) {
   return out;
 }
 
-// The PR with only the asks that still wait (so a PR does not read "asking" after the session got its answer). An ask is handled when the local session sent the cloud session a follow-up after it was asked
-// (`cloud-pilot nudge`: track.handledMs), or, for an ask whose answer is for an older commit, when the session pushed
+// The PR with only the asks that still wait (so a PR does not read "asking" after the session got its answer). An ask is handled when the local session dismissed it
+// (`cloud-pilot dismiss`: track.handledMs), or, for an ask whose answer is for an older commit, when the session pushed
 // again after that was told. A session keeps pushing while it waits, but never rewrites its branch (cloud
 // policy), and an answer stays good for commits built on the answered one: an ask is stale only after a rebase or
 // force-push, which a waiting session does not do, so a session that rebased and pushes on went on.
@@ -231,8 +232,17 @@ function branchTrack(track, now, nowMs) {
   const memo = { ...(track.memo ?? {}) };
   const events = [];
   if (!track.branch) {
-    const fresh = nowMs - track.createdMs < FRESH_MS;
-    return { events, memo, active: fresh, view: { state: fresh ? 'working' : 'untracked', detail: fresh ? 'just started' : 'no branch to watch', lastActivityMs: track.createdMs } };
+    // Known by its session link only: the hub gives it the branch of its PR once that shows (hub.mjs adoptSessionBranch).
+    // No no-push here: a branch it pushed without a PR cannot be seen.
+    const linked = Boolean(sessionIdOf(track.url));
+    const idle = nowMs - track.createdMs;
+    const active = idle < (linked ? ABANDON_MS : FRESH_MS);
+    if (!active && linked) {
+      events.push(ev(track, 'abandoned', { idle_min: Math.round(idle / 60000), note: 'No new pull request of this cloud session showed up, and its branch is not known. Look at the session itself (url); to follow it again, track it with --branch.' }, true));
+    }
+    const view = active ? { state: idle < 30 * 60_000 ? 'working' : 'silent', detail: idle < FRESH_MS ? 'just started' : 'no PR yet' }
+      : linked ? { state: 'abandoned', detail: `abandoned (${Math.round(idle / 3600000)} h idle)` } : { state: 'untracked', detail: 'no branch to watch' };
+    return { events, memo, active, view: { ...view, lastActivityMs: track.createdMs } };
   }
   // The snapshot decided which PR is this track's (snapshot.current); hand-built snapshots fall back to currentPr.
   const cand = now.prs[track.branch];
