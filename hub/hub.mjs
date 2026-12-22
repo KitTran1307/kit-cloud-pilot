@@ -8,7 +8,7 @@
 //   node hub.mjs unwatch --repo owner/name  stop watching (tracks it already made go on)
 //   node hub.mjs doctor                     what this machine has: node, git, gh, its login, claude, a terminal helper (one JSON line)
 //   node hub.mjs wait [--max-min 240] [--settle-sec 60]   run with Bash run_in_background; exits with one JSON line
-//   node hub.mjs status [--json] | untrack --id <id> | stop | daemon
+//   node hub.mjs status [--all] [--json] | untrack --id <id> | stop | daemon
 //
 // The calling session is CLAUDE_CODE_SESSION_ID / CLAUDE_PID / CLAUDE_CONFIG_DIR from the environment (set in every
 // Claude Code tool shell, Desktop included). `wait` starts the hub when it is not running; the hub exits by itself
@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { paths, readJson, writeJson, listJson, remove, log, withLock, isAlive } from './lib/store.mjs';
 import { makeApi, makeTokenFor, errorKind, isOffline, GH_AUTH_TIMEOUT_MS } from './lib/gh.mjs';
-import { snapshot, TRACK_GRACE_MS } from './lib/poll.mjs';
+import { snapshot, claudeRefs, claudeRefsPath, makeReleases, TRACK_GRACE_MS } from './lib/poll.mjs';
 import { trackEvents, trackTitle, askReminder, isInfoEvent, ASK_KINDS, OPEN_PR_ABANDON_MS } from './lib/events.mjs';
 import { inheritable, route, watchersOf } from './lib/route.mjs';
 import { sessionOfPid } from './lib/sessions.mjs';
@@ -463,26 +463,65 @@ const PLAIN_ERRORS = {
 };
 const plainError = (message) => PLAIN_ERRORS[errorKind(message)] ?? String(message).split('\n')[0];
 
+// How old the last complete look may be before status and doctor say so: the interval, the round itself and some slack
+// for a slow machine.
+export const LOOK_SLACK_MS = 90_000;
+const minutes = (ms) => `${Math.round(ms / 60_000)} min`;
+
+// What state.json says about the age of what it shows: { ageMs, everyMs, late } of the last complete look (null: none
+// yet, or nothing tracked) and the repos whose own last answer is older than that allows: { repo: ageMs }.
+export function lookAge(state, nowMs = Date.now()) {
+  const since = new Map(); // repo: when its oldest live row began; a look from before that is not late for it
+  for (const r of state?.rows ?? []) if (r.active) since.set(r.repo, Math.min(since.get(r.repo) ?? Infinity, r.createdMs ?? 0));
+  const { polledMs, intervalMs, looks } = state?.hub ?? {};
+  if (!since.size || !Number.isFinite(polledMs)) return { look: null, behind: {} };
+  const from = Math.max(polledMs, Math.min(...since.values()));
+  const everyMs = intervalMs ?? POLL_MS;
+  const late = (ms) => nowMs - ms > everyMs + LOOK_SLACK_MS;
+  const known = Object.entries(looks ?? {}).filter(([repo]) => since.has(repo)).map(([repo, ms]) => [repo, Math.max(ms, since.get(repo))]);
+  const old = known.filter(([, ms]) => late(ms));
+  const behind = late(from) && old.length === known.length ? [] : old.map(([repo, ms]) => [repo, nowMs - ms]); // all of them: the look says it
+  return { look: { ageMs: nowMs - from, everyMs, late: late(from) }, behind: Object.fromEntries(behind) };
+}
+
+// One line for the person when what is shown is old, else ''.
+export function lateLook(state, nowMs = Date.now()) {
+  const { look } = lookAge(state, nowMs);
+  return look?.late ? `the last complete look at GitHub was ${minutes(look.ageMs)} ago (every ${minutes(look.everyMs)} is normal)` : '';
+}
+
+// Finished rows that say nothing of a cloud session: a watch handed to a session that has its own, a track merged into another.
+const superseded = (r) => !r.active && (r.state === 'adopted' || (r.kind === 'repo' && r.state === 'parked' && /new owner/.test(r.detail ?? '')));
+
+// The lines `status` prints. Rows that wait for someone (silent, asking, a failed CI) come first, then what runs, then what ended.
+export function statusLines(state, { hub = null, all = false, nowMs = Date.now() } = {}) {
+  const at = state.updatedMs ? new Date(state.updatedMs) : null;
+  const updated = at ? (at.toDateString() === new Date(nowMs).toDateString() ? at.toLocaleTimeString() : at.toLocaleString()) : '-';
+  const lines = [`cloud-pilot hub: ${hub ? `running (pid ${hub.pid})` : 'not running'} · updated ${updated}`];
+  const late = lateLook(state, nowMs);
+  if (late) lines.push(`Outdated: ${late}`);
+  const { behind } = lookAge(state, nowMs);
+  const errors = state.errors ?? {};
+  for (const [repo, message] of Object.entries(errors)) lines.push(`Error: ${repo}: ${plainError(message)}${behind[repo] ? ` (last read ${minutes(behind[repo])} ago)` : ''}`);
+  for (const [repo, ms] of Object.entries(behind)) if (!errors[repo]) lines.push(`Outdated: ${repo} was last read ${minutes(ms)} ago`);
+  const every = state.rows ?? [];
+  const rows = all ? every : every.filter((r) => !superseded(r));
+  const waits = (r) => r.active && (r.state === 'silent' || r.state === 'question' || r.ci === 'failure');
+  const line = (r) => `${r.active ? '*' : '-'} ${String(r.account).padEnd(7)} ${r.repo.padEnd(34)} ${(r.branch || (r.kind === 'repo' ? '(whole repo)' : '(no branch)')).padEnd(30)} ${r.detail ?? ''}  ${r.url ?? ''}`;
+  const first = rows.filter(waits);
+  const rest = [...rows.filter((r) => r.active && !waits(r)), ...rows.filter((r) => !r.active)];
+  if (first.length) lines.push('Needs attention:', ...first.map(line), ...(rest.length ? ['Others:'] : []));
+  lines.push(...rest.map(line));
+  if (!rows.length) lines.push('No cloud sessions are tracked.');
+  const hidden = every.length - rows.length;
+  if (hidden) lines.push(`${hidden} finished ${hidden === 1 ? 'row' : 'rows'} followed elsewhere left out (cloud-pilot status --all)`);
+  return lines;
+}
+
 function cmdStatus(p, flags) {
   const state = readJson(p.state, { rows: [] }, { cache: true });
   const hub = hubAlive(p);
-  if (flags.json) { console.log(JSON.stringify({ hub, ...state })); return; }
-  const at = state.updatedMs ? new Date(state.updatedMs) : null;
-  const updated = at ? (at.toDateString() === new Date().toDateString() ? at.toLocaleTimeString() : at.toLocaleString()) : '-';
-  console.log(`cloud-pilot hub: ${hub ? `running (pid ${hub.pid})` : 'not running'} · updated ${updated}`);
-  for (const [repo, message] of Object.entries(state.errors ?? {})) console.log(`Error: ${repo}: ${plainError(message)}`);
-  // Silent, asking or with a failed CI: these wait for someone and come first.
-  const rows = state.rows ?? [];
-  const waits = (r) => r.active && (r.state === 'silent' || r.state === 'question' || r.ci === 'failure');
-  const print = (r) => {
-    console.log(`${r.active ? '*' : '-'} ${String(r.account).padEnd(7)} ${r.repo.padEnd(34)} ${(r.branch || (r.kind === 'repo' ? '(whole repo)' : '(no branch)')).padEnd(30)} ${r.detail ?? ''}  ${r.url ?? ''}`);
-  };
-  const first = rows.filter(waits);
-  if (first.length) console.log('Needs attention:');
-  first.forEach(print);
-  if (first.length && first.length < rows.length) console.log('Others:');
-  rows.filter((r) => !waits(r)).forEach(print);
-  if (!rows.length) console.log('No cloud sessions are tracked.');
+  console.log(flags.json ? JSON.stringify({ hub, ...state, ...lookAge(state) }) : statusLines(state, { hub, all: Boolean(flags.all) }).join('\n'));
 }
 
 // ---- the daemon -----------------------------------------------------------------------------------------------------
@@ -655,143 +694,181 @@ function settleOwner(p, t, list, waiters, { nowMs, aliveFn, sessionOf }) {
 
 const toastWhat = (e) => (e.kind === 'question_waiting' ? `a question has waited ${e.waiting_min} min for an answer${e.pr ? ` (PR #${e.pr})` : ''}` : e.kind);
 
-// One poll of every repo with active tracks. Injectable: api, publicKey, nowMs, notify, aliveFn, cleanup, env,
-// alert (phone alerts), autofix (tell the session to fix its failed CI or conflict).
-export function pollOnce(p, {
-  api, publicKey = null, nowMs = Date.now(), notify = toast, aliveFn = isAlive, cleanup, env = process.env, alert = alertEvents, autofix = startAutofix,
-  sessionOf = sessionOfPid,
-} = {}) {
+const releases = makeReleases();
+const SLOW_LOOK_MS = 60_000; // hub.log names a repo that took longer
+
+// One round: a look at every repo with active tracks, side by side, so a slow or dead one holds up no other. Injectable:
+// api, publicKey, nowMs, notify, aliveFn, cleanup, env, alert (phone alerts), autofix (tell the session to fix its failed
+// CI or conflict). For the daemon: `busy` holds the repos an earlier round is still reading (left out of this one),
+// `current()` turns false when this hub must not write any more, `onLook(repo, error)` follows each finished look.
+export async function pollOnce(p, { busy = new Set(), onLook = () => {}, aliveFn = isAlive, sessionOf = sessionOfPid, ...opts } = {}) {
+  const ctx = { nowMs: Date.now(), publicKey: null, notify: toast, env: process.env, alert: alertEvents, autofix: startAutofix, release: releases, current: () => true, ...opts, aliveFn, sessionOf };
   const active = readJson(p.tracked, []).filter((t) => t.active);
-  const snaps = readJson(p.snapshots, {}, { cache: true });
   const errors = {};
-  // Who listens: running waits, then sessions whose repo watch is live (their kit-cloud band takes their queue).
-  const waiters = [...liveWaiters(p, aliveFn), ...watchersOf(readJson(p.tracked, []), aliveFn, sessionOf)];
-  const ctx = { nowMs, aliveFn, notify, alert, env, sessionOf };
-  for (const repo of [...new Set(active.map((t) => t.repo))]) {
-    let tracks = active.filter((t) => t.repo === repo);
+  let broken = 0;
+  await Promise.all([...new Set(active.map((t) => t.repo))].filter((repo) => !busy.has(repo)).map(async (repo) => {
+    busy.add(repo);
+    const began = Date.now();
     try {
-      if (adoptBranches(p, api, repo, tracks, nowMs).length) tracks = readJson(p.tracked, []).filter((t) => t.active && t.repo === repo);
-    } catch (err) { log(p, `adopt ${repo} failed: ${String(err.message).slice(0, 200)}`); }
-    let now;
-    try {
-      now = snapshot(api, repo, tracks, { nowMs, publicKey, prev: snaps[repo] });
+      const error = await lookAt(p, repo, ctx);
+      const took = Date.now() - began;
+      if (took > SLOW_LOOK_MS) log(p, `look at ${repo} took ${Math.round(took / 1000)} s`);
+      if (!ctx.current()) return;
+      if (error) errors[repo] = error;
+      onLook(repo, error);
     } catch (err) {
-      errors[repo] = String(err.message).slice(0, 300);
-      log(p, `poll ${repo} failed: ${errors[repo]}`);
-      const kind = errorKind(errors[repo]);
-      const offline = kind === 'offline'; // passes by itself and says nothing of the repository: only state.json shows it
-      withLock(p, () => { // after ERROR_STREAK failures in a row the owners hear it once
-        const list = readJson(p.tracked, []);
-        for (const t of list.filter((x) => x.active && x.repo === repo)) {
-          const m = t.memo ?? {};
-          const failed = Math.min(nowMs - (m.errLastMs ?? nowMs), ERROR_GAP_MAX_MS);
-          const alone = route(t, waiters, aliveFn, { sessionOf }).orphaned;
-          t.memo = {
-            ...m, errLastMs: nowMs, errAloneMs: alone ? (m.errAloneMs ?? 0) + failed : 0,
-            ...(offline ? {} : { errStreak: (m.errStreak ?? 0) + 1, errForMs: (m.errForMs ?? 0) + (kind === 'denied' ? failed : 0) }),
-          };
-          // A branch the watch found by itself was never asked for: its trouble shows in the band, not as a toast.
-          if (!offline && t.memo.errStreak === ERROR_STREAK && !t.discoveredBy) deliver(p, t, [{ kind: 'error', urgent: true, repo, branch: t.branch || undefined, url: t.url || undefined, trackId: t.id, message: errors[repo] }], waiters, ctx);
-          if (t.kind === 'repo' && t.memo.errAloneMs >= PARK_REPO_AFTER_MS) {
-            t.active = false; t.endedMs = nowMs;
-            t.view = { ...(t.view ?? {}), state: 'parked', detail: 'stopped: no local session is watching' };
-          } else if (t.memo.errForMs >= ERROR_GIVE_UP_MS || t.memo.errAloneMs >= ERROR_ALONE_MS) { // a deleted repo is not polled forever
-            const limit = t.memo.errForMs >= ERROR_GIVE_UP_MS ? ERROR_GIVE_UP_MS : ERROR_ALONE_MS;
-            t.active = false; t.endedMs = nowMs;
-            t.view = { ...(t.view ?? {}), state: 'error', detail: `stopped: GitHub unreadable for ${Math.round(limit / 3600000)} h` };
-            if (!t.discoveredBy) deliver(p, t, [{ kind: 'error', urgent: true, final: true, repo, branch: t.branch || undefined, url: t.url || undefined, trackId: t.id, message: `${errors[repo]} (tracking stopped)` }], waiters, ctx);
-          }
-        }
-        writeJson(p.tracked, list, { backup: true });
-      });
-      continue;
-    }
-    try {
-      if (adoptSessionBranch(p, repo, now, nowMs).length) tracks = readJson(p.tracked, []).filter((t) => t.active && t.repo === repo);
-    } catch (err) { log(p, `adopt ${repo} failed: ${String(err.message).slice(0, 200)}`); }
-    try {
-      if (claimSiblings(p, repo, now, nowMs).length) tracks = readJson(p.tracked, []).filter((t) => t.active && t.repo === repo);
-    } catch (err) { log(p, `claim ${repo} failed: ${String(err.message).slice(0, 200)}`); }
-    // Tracks the local session dismissed: their asks before that count as handled (events.mjs openAsks).
-    let handled = {};
-    try { handled = readJson(p.handled, {}) ?? {}; } catch { handled = {}; }
-    for (const t0 of tracks) {
-      const r = trackEvents(Number.isFinite(handled[t0.id]) ? { ...t0, handledMs: handled[t0.id] } : t0, snaps[repo], now, nowMs);
-      let mergedOk = false;
-      withLock(p, () => {
-        const list = readJson(p.tracked, []);
-        const t = list.find((x) => x.id === t0.id);
-        if (!t || !t.active) return; // untracked meanwhile
-        // A started session that never pushed sets its account aside; any push by a session of that account clears it.
-        const account = t.owner?.account;
-        const noPush = r.events.find((e) => e.kind === 'no-push');
-        if (account && noPush) {
-          // An account that reached GitHub lately is not set aside: this silence is something else.
-          const evidence = silenceEvidence(list, t, nowMs);
-          noPush.note += ` ${evidence.text}`;
-          if (!evidence.reaches && setAside(p, account, { repo: t.repo, branch: t.branch, url: t.url, title: trackTitle(t) ?? t.title, trackId: t.id }, nowMs)) {
-            log(p, `account ${account} set aside: ${t.repo} ${t.branch} pushed nothing`);
-          }
-          const aside = Boolean(setAsideOf(p, account, nowMs));
-          noPush.account_set_aside = aside;
-          if (aside) noPush.note += ` Account ${account} is set aside: cloud-pilot start refuses it until one of its sessions pushes, until the person has found the cause and runs cloud-pilot account --ok ${account}, or for ${ASIDE_MS / 3600_000} h. Do not start this task in the cloud again meanwhile.`;
-        }
-        // Level-triggered: any push by a session of a set-aside account, after it was set aside, brings it back.
-        // Only a commit or a new PR counts: a comment or a merge by the local side moves the PR's updated_at too.
-        const tipMs = now.branches?.[t.branch]?.exists ? (now.branches[t.branch].tipMs ?? 0) : 0;
-        const prMs = toMsOf(now.prs?.[t.branch]?.createdAt) || 0;
-        const pushedMs = Math.max(tipMs, prMs, tipMs ? 0 : t.view?.pushedMs ?? 0); // a branch deleted since still counts for its account
-        if (r.memo.sawBranch && pushedMs) r.view = { ...r.view, pushedMs };
-        const entry = account && !t.discoveredBy ? setAsideOf(p, account, nowMs) : null;
-        if (entry && r.memo.sawBranch && pushedMs > (entry.sinceMs ?? Infinity) && clearAside(p, account, nowMs)) {
-          log(p, `account ${account} back: ${t.repo} ${t.branch} pushed`);
-        }
-        t.memo = { ...r.memo, errStreak: 0, errForMs: 0, errAloneMs: 0, errLastMs: null };
-        t.view = r.view;
-        // A question still unanswered is told again, to the session and the person, until it is answered.
-        const remind = r.active ? askReminder(t, nowMs) : null;
-        if (remind) r.events.push(remind);
-        if (!r.active) { t.active = false; t.endedMs = nowMs; }
-        if (r.events.length) {
-          // A failed CI or a merge conflict of a branch track goes back to the session that made the PR (at most twice
-          // per commit). Started in the background; the event says whether a notice was dispatched.
-          if (t.kind === 'branch') {
-            for (const e of r.events) {
-              // A follow-up (events.mjs autofixFollowUp) already carries its autofix: it goes to the person, not back.
-              if ((e.kind !== 'ci-failed' && e.kind !== 'conflict') || e.autofix) continue;
-              try { e.autofix = autofix(t, e, now.prs?.[t.branch], { env, nowMs, log: (line) => log(p, line), tracked: list }); } catch (err) {
-                log(p, `autofix ${t.id} failed: ${String(err?.message ?? err).slice(0, 200)}`);
-                e.autofix = { sent: false, reason: 'autofix failed (see hub.log)' };
-              }
-              // Sent: watched, so a state that still holds AUTOFIX_GRACE_MS later is told after all.
-              const head = now.prs?.[t.branch]?.headSha;
-              if (e.autofix?.sent === true && head) t.memo = { ...t.memo, autofixWatch: { ...(t.memo?.autofixWatch ?? {}), [e.kind]: { head, ms: nowMs } } };
-            }
-          }
-          try { deliver(p, t, r.events, waiters, ctx); } catch (err) { log(p, `deliver ${t.id} failed: ${err.message}`); }
-        }
-        else if (t.active) settleOwner(p, t, list, waiters, ctx);
-        if (t.kind === 'repo' && t.orphanedSinceMs && nowMs - t.orphanedSinceMs >= PARK_REPO_AFTER_MS) {
+      // A busy lock, a file a scanner holds: this repo's look is made again, the others go on.
+      broken += 1;
+      log(p, `look at ${repo} failed: ${String(err.stack || err).split('\n').slice(0, 4).join(' | ')}`);
+    } finally { busy.delete(repo); }
+  }));
+  if (ctx.current()) {
+    const live = new Set([...active, ...readJson(p.tracked, []).filter((t) => t.active)].map((t) => t.repo));
+    const snaps = readJson(p.snapshots, {}, { cache: true });
+    const kept = Object.entries(snaps).filter(([repo]) => live.has(repo));
+    if (kept.length < Object.keys(snaps).length) writeJson(p.snapshots, Object.fromEntries(kept));
+    ctx.api.flush?.();
+  }
+  return { errors, broken, waiters: listeners(p, ctx).length, active: active.length };
+}
+
+// Who listens: running waits, then sessions whose repo watch is live (their kit-cloud band takes their queue).
+const listeners = (p, { aliveFn, sessionOf }) => [...liveWaiters(p, aliveFn), ...watchersOf(readJson(p.tracked, []), aliveFn, sessionOf)];
+
+// The same path asked for twice in one look is one call.
+function oneLook(api) {
+  const seen = new Map();
+  return { get(path, opts) { if (!seen.has(path)) seen.set(path, (async () => api.get(path, opts))()); return seen.get(path); } };
+}
+
+// One look at one repo: first every read (GitHub, nothing written but an adopted branch), then in one go, with no wait in
+// between, what they mean for its tracks. Resolves the error of a repo that could not be read, else null.
+async function lookAt(p, repo, ctx) {
+  const { api, publicKey, nowMs, aliveFn, sessionOf, cleanup, env, autofix, release, current } = ctx;
+  const mine = () => readJson(p.tracked, []).filter((t) => t.active && t.repo === repo);
+  const before = readJson(p.snapshots, {}, { cache: true })[repo];
+  const reads = oneLook(api);
+  let tracks = mine();
+  let now;
+  let error = null;
+  try {
+    if ((await adoptBranches(p, reads, repo, tracks, nowMs, current)).length) tracks = mine();
+  } catch (err) { log(p, `adopt ${repo} failed: ${String(err.message).slice(0, 200)}`); }
+  try {
+    now = await snapshot(reads, repo, tracks, { nowMs, publicKey, prev: before, release });
+  } catch (err) { error = String(err.message).slice(0, 300); }
+  if (!current()) return error;
+  const waiters = listeners(p, ctx);
+  if (error) {
+    log(p, `poll ${repo} failed: ${error}`);
+    const kind = errorKind(error);
+    const offline = kind === 'offline'; // passes by itself and says nothing of the repository: only state.json shows it
+    withLock(p, () => { // after ERROR_STREAK failures in a row the owners hear it once
+      const list = readJson(p.tracked, []);
+      for (const t of list.filter((x) => x.active && x.repo === repo)) {
+        const m = t.memo ?? {};
+        const failed = Math.min(nowMs - (m.errLastMs ?? nowMs), ERROR_GAP_MAX_MS);
+        const alone = route(t, waiters, aliveFn, { sessionOf }).orphaned;
+        t.memo = {
+          ...m, errLastMs: nowMs, errAloneMs: alone ? (m.errAloneMs ?? 0) + failed : 0,
+          ...(offline ? {} : { errStreak: (m.errStreak ?? 0) + 1, errForMs: (m.errForMs ?? 0) + (kind === 'denied' ? failed : 0) }),
+        };
+        // A branch the watch found by itself was never asked for: its trouble shows in the band, not as a toast.
+        if (!offline && t.memo.errStreak === ERROR_STREAK && !t.discoveredBy) deliver(p, t, [{ kind: 'error', urgent: true, repo, branch: t.branch || undefined, url: t.url || undefined, trackId: t.id, message: error }], waiters, ctx);
+        if (t.kind === 'repo' && t.memo.errAloneMs >= PARK_REPO_AFTER_MS) {
           t.active = false; t.endedMs = nowMs;
           t.view = { ...(t.view ?? {}), state: 'parked', detail: 'stopped: no local session is watching' };
-          log(p, `repo track ${t.id} parked: no live session for ${Math.round(PARK_REPO_AFTER_MS / 3600000)} h`);
+        } else if (t.memo.errForMs >= ERROR_GIVE_UP_MS || t.memo.errAloneMs >= ERROR_ALONE_MS) { // a deleted repo is not polled forever
+          const limit = t.memo.errForMs >= ERROR_GIVE_UP_MS ? ERROR_GIVE_UP_MS : ERROR_ALONE_MS;
+          t.active = false; t.endedMs = nowMs;
+          t.view = { ...(t.view ?? {}), state: 'error', detail: `stopped: GitHub unreadable for ${Math.round(limit / 3600000)} h` };
+          if (!t.discoveredBy) deliver(p, t, [{ kind: 'error', urgent: true, final: true, repo, branch: t.branch || undefined, url: t.url || undefined, trackId: t.id, message: `${error} (tracking stopped)` }], waiters, ctx);
         }
-        mergedOk = r.events.some((e) => e.kind === 'merged');
-        writeJson(p.tracked, list, { backup: true });
-      });
-      if ((cleanup ?? t0.deleteMerged === true) && mergedOk && t0.kind === 'branch' && t0.branch) cleanupBranch(p, api, repo, t0.branch, r.events.find((e) => e.kind === 'merged'));
-    }
-    discover(p, repo, tracks, snaps[repo], now, nowMs);
-    snaps[repo] = now;
-    writeJson(p.snapshots, snaps); // per repo: a crash later in the loop does not replay this repo's events
+      }
+      writeJson(p.tracked, list, { backup: true });
+    });
+    return error;
   }
-  const live = new Set(active.map((t) => t.repo));
-  if (Object.keys(snaps).some((repo) => !live.has(repo))) {
-    for (const repo of Object.keys(snaps)) if (!live.has(repo)) delete snaps[repo];
-    writeJson(p.snapshots, snaps);
+  try {
+    if (adoptSessionBranch(p, repo, now, nowMs).length) tracks = readJson(p.tracked, []).filter((t) => t.active && t.repo === repo);
+  } catch (err) { log(p, `adopt ${repo} failed: ${String(err.message).slice(0, 200)}`); }
+  try {
+    if (claimSiblings(p, repo, now, nowMs).length) tracks = readJson(p.tracked, []).filter((t) => t.active && t.repo === repo);
+  } catch (err) { log(p, `claim ${repo} failed: ${String(err.message).slice(0, 200)}`); }
+  // Tracks the local session dismissed: their asks before that count as handled (events.mjs openAsks).
+  let handled = {};
+  try { handled = readJson(p.handled, {}) ?? {}; } catch { handled = {}; }
+  const merged = []; // branches to delete once this look is on record
+  for (const t0 of tracks) {
+    const r = trackEvents(Number.isFinite(handled[t0.id]) ? { ...t0, handledMs: handled[t0.id] } : t0, before, now, nowMs);
+    let mergedOk = false;
+    withLock(p, () => {
+      const list = readJson(p.tracked, []);
+      const t = list.find((x) => x.id === t0.id);
+      if (!t || !t.active) return; // untracked meanwhile
+      // A started session that never pushed sets its account aside; any push by a session of that account clears it.
+      const account = t.owner?.account;
+      const noPush = r.events.find((e) => e.kind === 'no-push');
+      if (account && noPush) {
+        // An account that reached GitHub lately is not set aside: this silence is something else.
+        const evidence = silenceEvidence(list, t, nowMs);
+        noPush.note += ` ${evidence.text}`;
+        if (!evidence.reaches && setAside(p, account, { repo: t.repo, branch: t.branch, url: t.url, title: trackTitle(t) ?? t.title, trackId: t.id }, nowMs)) {
+          log(p, `account ${account} set aside: ${t.repo} ${t.branch} pushed nothing`);
+        }
+        const aside = Boolean(setAsideOf(p, account, nowMs));
+        noPush.account_set_aside = aside;
+        if (aside) noPush.note += ` Account ${account} is set aside: cloud-pilot start refuses it until one of its sessions pushes, until the person has found the cause and runs cloud-pilot account --ok ${account}, or for ${ASIDE_MS / 3600_000} h. Do not start this task in the cloud again meanwhile.`;
+      }
+      // Level-triggered: any push by a session of a set-aside account, after it was set aside, brings it back.
+      // Only a commit or a new PR counts: a comment or a merge by the local side moves the PR's updated_at too.
+      const tipMs = now.branches?.[t.branch]?.exists ? (now.branches[t.branch].tipMs ?? 0) : 0;
+      const prMs = toMsOf(now.prs?.[t.branch]?.createdAt) || 0;
+      const pushedMs = Math.max(tipMs, prMs, tipMs ? 0 : t.view?.pushedMs ?? 0); // a branch deleted since still counts for its account
+      if (r.memo.sawBranch && pushedMs) r.view = { ...r.view, pushedMs };
+      const entry = account && !t.discoveredBy ? setAsideOf(p, account, nowMs) : null;
+      if (entry && r.memo.sawBranch && pushedMs > (entry.sinceMs ?? Infinity) && clearAside(p, account, nowMs)) {
+        log(p, `account ${account} back: ${t.repo} ${t.branch} pushed`);
+      }
+      t.memo = { ...r.memo, errStreak: 0, errForMs: 0, errAloneMs: 0, errLastMs: null };
+      t.view = r.view;
+      // A question still unanswered is told again, to the session and the person, until it is answered.
+      const remind = r.active ? askReminder(t, nowMs) : null;
+      if (remind) r.events.push(remind);
+      if (!r.active) { t.active = false; t.endedMs = nowMs; }
+      if (r.events.length) {
+        // A failed CI or a merge conflict of a branch track goes back to the session that made the PR (at most twice
+        // per commit). Started in the background; the event says whether a notice was dispatched.
+        if (t.kind === 'branch') {
+          for (const e of r.events) {
+            // A follow-up (events.mjs autofixFollowUp) already carries its autofix: it goes to the person, not back.
+            if ((e.kind !== 'ci-failed' && e.kind !== 'conflict') || e.autofix) continue;
+            try { e.autofix = autofix(t, e, now.prs?.[t.branch], { env, nowMs, log: (line) => log(p, line), tracked: list }); } catch (err) {
+              log(p, `autofix ${t.id} failed: ${String(err?.message ?? err).slice(0, 200)}`);
+              e.autofix = { sent: false, reason: 'autofix failed (see hub.log)' };
+            }
+            // Sent: watched, so a state that still holds AUTOFIX_GRACE_MS later is told after all.
+            const head = now.prs?.[t.branch]?.headSha;
+            if (e.autofix?.sent === true && head) t.memo = { ...t.memo, autofixWatch: { ...(t.memo?.autofixWatch ?? {}), [e.kind]: { head, ms: nowMs } } };
+          }
+        }
+        try { deliver(p, t, r.events, waiters, ctx); } catch (err) { log(p, `deliver ${t.id} failed: ${err.message}`); }
+      }
+      else if (t.active) settleOwner(p, t, list, waiters, ctx);
+      if (t.kind === 'repo' && t.orphanedSinceMs && nowMs - t.orphanedSinceMs >= PARK_REPO_AFTER_MS) {
+        t.active = false; t.endedMs = nowMs;
+        t.view = { ...(t.view ?? {}), state: 'parked', detail: 'stopped: no local session is watching' };
+        log(p, `repo track ${t.id} parked: no live session for ${Math.round(PARK_REPO_AFTER_MS / 3600000)} h`);
+      }
+      mergedOk = r.events.some((e) => e.kind === 'merged');
+      writeJson(p.tracked, list, { backup: true });
+    });
+    if ((cleanup ?? t0.deleteMerged === true) && mergedOk && t0.kind === 'branch' && t0.branch) merged.push([t0.branch, r.events.find((e) => e.kind === 'merged')]);
   }
-  api.flush?.();
-  return { errors, waiters: waiters.length, active: active.length };
+  discover(p, repo, tracks, before, now, nowMs);
+  writeJson(p.snapshots, { ...readJson(p.snapshots, {}, { cache: true }), [repo]: now }); // per repo: a crash later does not replay this repo's events
+  for (const [branch, event] of merged) await cleanupBranch(p, api, repo, branch, event);
+  return null;
 }
 
 // A cloud session is told its branch (claude/<slug>) but usually pushes claude/<slug>-<random> (claude/fix-login-a1-968lrs
@@ -802,15 +879,14 @@ export const ADOPT_WINDOW_MS = 4 * 3600_000; // a track looks for its real branc
 const ADOPT_SLACK_MS = 10 * 60_000; // a tip this much older than the track still counts (the session pushed before the track)
 const toMsOf = (iso) => (typeof iso === 'string' ? Date.parse(iso) : NaN);
 
-export function adoptBranches(p, api, repo, tracks, nowMs = Date.now()) {
+export async function adoptBranches(p, api, repo, tracks, nowMs = Date.now(), current = () => true) {
   const lower = repo.toLowerCase();
   const want = tracks.filter((t) => t.active && t.kind === 'branch' && t.branch && !t.requestedBranch && !t.discoveredBy
     && !t.memo?.sawBranch && nowMs - t.createdMs < ADOPT_WINDOW_MS);
   if (!want.length) return [];
   const adopted = [];
+  const names = claudeRefs(await api.get(claudeRefsPath(repo))).map((r) => r.branch);
   for (const t of want) {
-    const rows = api.get(`repos/${repo}/git/matching-refs/heads/${t.branch.split('/').map(encodeURIComponent).join('/')}`) ?? [];
-    const names = (Array.isArray(rows) ? rows : []).map((r) => String(r?.ref ?? '').replace(/^refs\/heads\//, ''));
     if (names.includes(t.branch)) continue; // its own branch exists: nothing to adopt
     const all = readJson(p.tracked, []).filter((x) => x.active && x.kind === 'branch' && x.repo.toLowerCase() === lower);
     const claims = (x, b) => b === x.branch || b.startsWith(`${x.requestedBranch || x.branch}-`);
@@ -819,12 +895,12 @@ export function adoptBranches(p, api, repo, tracks, nowMs = Date.now()) {
       && !all.some((x) => x.id !== t.id && !x.discoveredBy && (x.branch === b || (claims(x, b) && (x.requestedBranch || x.branch).length > t.branch.length))));
     let best = null;
     for (const b of cands) {
-      const head = api.get(`repos/${repo}/branches/${encodeURIComponent(b)}`);
+      const head = await api.get(`repos/${repo}/branches/${encodeURIComponent(b)}`);
       const tipMs = toMsOf(head?.commit?.commit?.committer?.date);
       if (!Number.isFinite(tipMs) || tipMs < t.createdMs - ADOPT_SLACK_MS) continue; // an older session's branch
       if (!best || tipMs > best.tipMs) best = { branch: b, tipMs };
     }
-    if (!best) continue;
+    if (!best || !current()) continue;
     withLock(p, () => {
       const list = readJson(p.tracked, []);
       const me = list.find((x) => x.id === t.id);
@@ -961,17 +1037,17 @@ function moveTrackEvents(p, trackId, fromSession, toSession) {
 
 // Delete a merged claude/* branch only when its tip is still the merged PR's head: new work pushed after the merge
 // (or a reused branch name) is never deleted.
-function cleanupBranch(p, api, repo, branch, merged) {
+async function cleanupBranch(p, api, repo, branch, merged) {
   try {
     if (!/^claude\//.test(branch)) return;
-    const tip = api.tipSha ? api.tipSha(repo, branch) : merged?.head_sha;
+    const tip = api.tipSha ? await api.tipSha(repo, branch) : merged?.head_sha;
     if (!tip) { log(p, `branch ${repo}:${branch} already gone`); return; }
     if (!merged?.head_sha || tip !== merged.head_sha) { log(p, `branch ${repo}:${branch} kept: tip ${tip.slice(0, 9)} is not the merged head ${String(merged?.head_sha).slice(0, 9)}`); return; }
     // Only a merge into the repository's default branch counts: a PR merged into some other branch (one anyone with
     // push rights could open) never deletes the person's branch.
-    const defaultBranch = api.get(`repos/${repo}`)?.default_branch;
+    const defaultBranch = (await api.get(`repos/${repo}`))?.default_branch;
     if (!defaultBranch || merged.base_ref !== defaultBranch) { log(p, `branch ${repo}:${branch} kept: merged into ${merged.base_ref || '?'}, not the default branch`); return; }
-    api.del(`repos/${repo}/git/refs/heads/${branch.split('/').map(encodeURIComponent).join('/')}`);
+    await api.del(`repos/${repo}/git/refs/heads/${branch.split('/').map(encodeURIComponent).join('/')}`);
     log(p, `deleted merged branch ${repo}:${branch}`);
   } catch (err) {
     log(p, `branch cleanup ${repo}:${branch} failed: ${err.message}`);
@@ -1021,8 +1097,8 @@ export function hubPublicKey(env = process.env) {
   }
 }
 
-// Async so that between polls the event loop runs: phone alerts, autofix sends and their timeouts are promises and
-// timers, which a synchronous sleep would freeze. Each poll itself is still one synchronous pass.
+// The loop goes on while a round reads GitHub (heartbeat, stop, a new track, unread events), so nothing here waits for one.
+// Rounds start `nextInterval` apart; a repo still being read when the next one starts is left out of that one.
 // tickMs, now, poll: for tests.
 export async function cmdDaemon(p, { tickMs = TICK_MS, now = Date.now, poll = pollOnce } = {}) {
   if (hubAlive(p)) return;
@@ -1030,20 +1106,59 @@ export async function cmdDaemon(p, { tickMs = TICK_MS, now = Date.now, poll = po
   heartbeat(p, startedMs, startedMs);
   // Two starts at once both wrote the pid file: the last writer wins, the other leaves before doing anything.
   sleep(200 + Math.floor(Math.random() * 300));
-  if (readJson(p.pid, null, { cache: true })?.pid !== process.pid) return;
+  const holdsPid = () => readJson(p.pid, null, { cache: true })?.pid === process.pid;
+  if (!holdsPid()) return;
   log(p, `hub started pid ${process.pid}`);
-  const tokenFor = makeTokenFor(); // each repo read with its owner's gh login when gh holds it
+  const api = makeApi(p.etags, { tokenFor: makeTokenFor() }); // each repo read with its owner's gh login when gh holds it
+  let leaving = false;
+  const current = () => !leaving && holdsPid(); // asked again right before a look writes: one hub, never an event twice
+  const busy = new Set(); // repos being read now
+  const errors = {};
+  const looked = {}; // repo -> start of its last finished look, answered or not
+  const answered = { ...(readJson(p.state, {}, { cache: true })?.hub?.looks ?? {}) }; // the same, only answered ones
+  let intervalMs = POLL_MS;
+  let waiters = 0;
+  const show = () => {
+    const live = new Set(readJson(p.tracked, []).filter((t) => t.active).map((t) => t.repo));
+    for (const m of [errors, looked, answered]) for (const repo of Object.keys(m)) if (!live.has(repo)) delete m[repo];
+    const starts = Object.values(looked);
+    try {
+      withLock(p, () => {
+        const polledMs = starts.length ? Math.min(...starts) : readJson(p.state, {}, { cache: true })?.hub?.polledMs;
+        writeState(p, { hub: { pid: process.pid, polledMs, intervalMs, api: { ...api.stats }, waiters, looks: { ...answered } }, errors: { ...errors } });
+      });
+    } catch (err) { log(p, `state.json not written, the next look does it: ${String(err?.message ?? err).slice(0, 200)}`); }
+  };
   let nextPoll = 0;
+  let lastRound = 0;
+  const round = async (nowMs) => {
+    lastRound = nowMs;
+    const onLook = (repo, error) => {
+      looked[repo] = nowMs;
+      if (error) errors[repo] = error; else { delete errors[repo]; answered[repo] = nowMs; }
+      show(); // what one repo said is on show at once, whatever the others still wait for
+    };
+    try {
+      const res = await poll(p, { api, publicKey: hubPublicKey(), nowMs, busy, current, onLook }); // read each time: a key made later counts at once
+      if (!current()) return;
+      waiters = res.waiters;
+      intervalMs = nextInterval(readJson(p.tracked, []), nowMs);
+      if (lastRound === nowMs) nextPoll = res.broken ? now() + 30_000 : nowMs + intervalMs;
+      show();
+      prune(p, nowMs);
+    } catch (err) {
+      log(p, `round failed: ${String(err.stack || err).split('\n').slice(0, 4).join(' | ')}`);
+      nextPoll = now() + 30_000;
+    }
+  };
   let idleSince = null;
-  let looked = new Set(); // tracks of the last poll, failed or not: only one that is not here gets an early look
+  let seen = new Set(); // tracks a round has looked at, failed or not: only one that is not here gets an early look
   let lastBeat = startedMs;
   let lastUnread = 0;
-  const beat = () => { const t = now(); if (t - lastBeat >= HEARTBEAT_MS) { heartbeat(p, startedMs, t); lastBeat = t; } };
   try {
     for (;;) {
       try {
-        const mine = readJson(p.pid, null, { cache: true });
-        if (!mine || mine.pid !== process.pid) { log(p, 'pid file taken over: exiting'); return; }
+        if (!holdsPid()) { log(p, 'pid file taken over: exiting'); return; }
         const stop = readJson(`${p.dir}/stop`, null);
         if (stop) {
           remove(`${p.dir}/stop`);
@@ -1052,24 +1167,21 @@ export async function cmdDaemon(p, { tickMs = TICK_MS, now = Date.now, poll = po
         const nowMs = now();
         if (nowMs - lastBeat >= HEARTBEAT_MS) { heartbeat(p, startedMs, nowMs); lastBeat = nowMs; }
         const active = readJson(p.tracked, []).filter((t) => t.active);
-        const waiters = liveWaiters(p);
-        if (!active.length && !waiters.length) {
+        const waiting = liveWaiters(p).length;
+        if (!active.length && !waiting) {
           idleSince ??= nowMs;
           // Not while an unread event still waits for its desktop notification: nobody else would show it.
           if (nowMs - idleSince >= IDLE_MS && !notifyUnread(p, { nowMs })) { log(p, 'idle: exiting'); return; }
         } else idleSince = null;
         if (nowMs - lastUnread >= HEARTBEAT_MS) { lastUnread = nowMs; notifyUnread(p, { nowMs }); }
-        if (active.some((t) => !looked.has(t.id))) nextPoll = Math.min(nextPoll, nowMs + 3000); // a new track: look soon
-        if (active.length && nowMs >= nextPoll) {
-          looked = new Set(active.map((t) => t.id));
-          const api = makeApi(p.etags, { tokenFor, onCall: beat });
-          const res = poll(p, { api, publicKey: hubPublicKey(), nowMs }); // read each time: a key made later counts at once
-          const interval = nextInterval(readJson(p.tracked, []), nowMs);
-          writeState(p, { hub: { pid: process.pid, polledMs: nowMs, intervalMs: interval, api: api.stats, waiters: res.waiters }, errors: res.errors });
-          nextPoll = nowMs + interval;
-          prune(p, nowMs);
+        const free = active.filter((t) => !busy.has(t.repo));
+        if (free.some((t) => !seen.has(t.id))) nextPoll = Math.min(nextPoll, nowMs + 3000); // a new track: look soon
+        if (free.length && nowMs >= nextPoll) {
+          seen = new Set([...free.map((t) => t.id), ...active.filter((t) => seen.has(t.id)).map((t) => t.id)]);
+          nextPoll = nowMs + intervalMs;
+          round(nowMs);
         } else if (!active.length && nowMs >= nextPoll) {
-          writeState(p, { hub: { pid: process.pid, polledMs: nowMs, waiters: waiters.length }, errors: {} });
+          writeState(p, { hub: { pid: process.pid, polledMs: nowMs, waiters: waiting }, errors: {} });
           nextPoll = nowMs + POLL_MS;
         }
       } catch (err) {
@@ -1080,8 +1192,9 @@ export async function cmdDaemon(p, { tickMs = TICK_MS, now = Date.now, poll = po
       await new Promise((resolve) => { setTimeout(resolve, tickMs); });
     }
   } finally {
+    leaving = true;
     try {
-      if (readJson(p.pid, null, { cache: true })?.pid === process.pid) remove(p.pid);
+      if (holdsPid()) remove(p.pid);
     } catch { /* leaving anyway */ }
   }
 }
@@ -1211,7 +1324,9 @@ export function doctor(p, { exec = execFileSync, version = process.version, env 
   if (claude.error) problems.push(claude.error);
   const pty = terminal ?? checkTerminal({ env });
   if (!pty.ok) problems.push(pty.problem);
-  return { ok: problems.length === 0, node: version, gh: ver.ok ? (/gh version ([\w.-]+)/.exec(ver.out)?.[1] ?? 'unknown') : null, ghSignedIn: Boolean(auth.ok), claude: claude.path ?? null, terminal: pty.ok, dir: p.dir, running: Boolean(hubAlive(p)), problems };
+  const state = readJson(p.state, {}, { cache: true });
+  const old = lateLook(state) || Object.entries(lookAge(state).behind).map(([repo, ms]) => `${repo} was last read ${minutes(ms)} ago`).join('; '); // a delay is nothing to install, so no problem
+  return { ok: problems.length === 0, node: version, gh: ver.ok ? (/gh version ([\w.-]+)/.exec(ver.out)?.[1] ?? 'unknown') : null, ghSignedIn: Boolean(auth.ok), claude: claude.path ?? null, terminal: pty.ok, dir: p.dir, running: Boolean(hubAlive(p)), problems, ...(old ? { note: old } : {}) };
 }
 
 // Run as a script (also through a symlink, a relative path or another drive-letter case on Windows).

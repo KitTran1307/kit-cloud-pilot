@@ -33,7 +33,7 @@ const github = ({ pulls = [], branches = {}, fail = null, compare = () => 'diver
     if (b) { const at = branches[decodeURIComponent(b[1])]; return at ? { commit: { sha: at.sha ?? SHA, commit: { committer: { date: iso(at.at ?? at) } } } } : null; }
     const c = /\/compare\/(\w+)\.\.\.(\w+)\?/.exec(p);
     if (c) return { status: compare(c[1], c[2]) };
-    return p.includes('matching-refs') ? Object.keys(branches).map((x) => ({ ref: `refs/heads/${x}`, object: { sha: SHA } })) : [];
+    return p.includes('matching-refs') ? Object.keys(branches).map((x) => ({ ref: `refs/heads/${x}`, object: { sha: branches[x].sha ?? SHA } })) : [];
   },
 });
 const world = () => {
@@ -51,50 +51,51 @@ const world = () => {
   };
 };
 
-test('failed polls around a long sleep, and any time offline or signed out, never end the track of an open session', () => {
+test('failed polls around a long sleep, and any time offline or signed out, never end the track of an open session', async () => {
   for (const fail of ['gh: Not Found (HTTP 404)', 'error connecting to api.github.com', 'gh: Bad credentials (HTTP 401)']) {
     const w = world();
     w.track();
-    w.poll(T0 + 3 * MIN);
-    w.poll(T0 + 5 * MIN, { fail });
-    w.poll(T0 + 60 * HOUR, { fail });
+    await w.poll(T0 + 3 * MIN);
+    await w.poll(T0 + 5 * MIN, { fail });
+    await w.poll(T0 + 60 * HOUR, { fail });
     assert.equal(w.tracks()[0].active, true, fail);
     assert.deepEqual(w.kinds(), []);
   }
   const w = world();
   w.track();
-  const res = Array.from({ length: 40 }, (_, i) => w.poll(T0 + i * HOUR, { fail: 'error connecting to api.github.com' })).at(-1);
+  let res;
+  for (let i = 0; i < 40; i += 1) res = await w.poll(T0 + i * HOUR, { fail: 'error connecting to api.github.com' });
   assert.equal(w.tracks()[0].active, true);
   assert.deepEqual(w.kinds(), [], 'being offline is no urgent event');
   assert.match(res.errors[REPO], /error connecting/);
 });
 
-test('a repository answered 404 for a day ends the track; a signed-out gh is told once', () => {
+test('a repository answered 404 for a day ends the track; a signed-out gh is told once', async () => {
   const w = world();
   w.track();
-  for (let i = 0; i <= 24 * 6; i += 1) w.poll(T0 + i * 10 * MIN, { fail: 'gh: Not Found (HTTP 404)' });
+  for (let i = 0; i <= 24 * 6; i += 1) await w.poll(T0 + i * 10 * MIN, { fail: 'gh: Not Found (HTTP 404)' });
   assert.equal(w.tracks()[0].active, false);
   assert.deepEqual(w.kinds(), ['error', 'error']);
   const s = world();
   s.track();
-  for (let i = 0; i < 40; i += 1) s.poll(T0 + i * HOUR, { fail: 'gh: Bad credentials (HTTP 401)' });
+  for (let i = 0; i < 40; i += 1) await s.poll(T0 + i * HOUR, { fail: 'gh: Bad credentials (HTTP 401)' });
   assert.equal(s.tracks()[0].active, true);
   assert.deepEqual(s.kinds(), ['error']);
 });
 
-test('with the local session gone, a track GitHub never answers for ends; one whose session is back goes on', () => {
+test('with the local session gone, a track GitHub never answers for ends; one whose session is back goes on', async () => {
   for (const fail of ['error connecting to api.github.com', 'To get started with GitHub CLI, please run: gh auth login', 'spawnSync gh ENOENT', 'gh: Server Error (HTTP 502)']) {
-    const run = (spec, hours, leave = 0) => {
+    const run = async (spec, hours, leave = 0) => {
       const w = world();
       w.track(spec);
-      for (let i = 0; i <= hours * 12; i += 1) { if (i === leave * 12) w.close(); w.poll(T0 + i * SLOW_POLL_MS, { fail }); }
+      for (let i = 0; i <= hours * 12; i += 1) { if (i === leave * 12) w.close(); await w.poll(T0 + i * SLOW_POLL_MS, { fail }); }
       return w;
     };
     const alone = ERROR_ALONE_MS / HOUR;
-    assert.equal(run({}, alone - 1).tracks()[0].active, true, fail);
-    assert.equal(run({}, alone).tracks()[0].active, false, fail);
-    assert.equal(run({}, alone + 10, 20).tracks()[0].active, true, 'the time the session was open does not count');
-    const watch = run({ kind: 'repo', branch: '', url: '', discover: true }, PARK_REPO_AFTER_MS / HOUR).tracks()[0];
+    assert.equal((await run({}, alone - 1)).tracks()[0].active, true, fail);
+    assert.equal((await run({}, alone)).tracks()[0].active, false, fail);
+    assert.equal((await run({}, alone + 10, 20)).tracks()[0].active, true, 'the time the session was open does not count');
+    const watch = (await run({ kind: 'repo', branch: '', url: '', discover: true }, PARK_REPO_AFTER_MS / HOUR)).tracks()[0];
     assert.deepEqual([watch.active, watch.view.state], [false, 'parked'], fail);
   }
 });
@@ -103,7 +104,7 @@ test('with the local session gone, a track GitHub never answers for ends; one wh
 const daemon = async (w, { fail, stopAt, onPoll = () => {} }) => {
   let nowMs = T0;
   const polls = [];
-  const poll = (p, o) => { polls.push(o.nowMs - T0); onPoll(polls.length, o.nowMs); return { errors: {}, waiters: 0, ...w.poll(o.nowMs, { fail }) }; };
+  const poll = (p, o) => { polls.push(o.nowMs - T0); onPoll(polls.length, o.nowMs); return w.poll(o.nowMs, { fail }); };
   await cmdDaemon(w.p, { tickMs: 1, poll, now: () => { nowMs += 2500; if (nowMs - T0 >= stopAt) writeJson(`${w.p.dir}/stop`, { at: nowMs }); return nowMs; } });
   return { polls, ranMs: nowMs - T0 };
 };
@@ -123,7 +124,7 @@ test('the hub looks at a failing repository once per round, and early only for a
 test('the hub leaves when idle, also with an unread event of a track whose notifications were turned off', async () => {
   const w = world();
   w.track();
-  w.poll(T0 + MIN, { pulls: [pull({ state: 'closed', merged_at: iso(T0 + MIN), closed_at: iso(T0 + MIN) })] });
+  await w.poll(T0 + MIN, { pulls: [pull({ state: 'closed', merged_at: iso(T0 + MIN), closed_at: iso(T0 + MIN) })] });
   assert.equal(w.unread(T0 + 2 * MIN), 1);
   writeJson(w.p.tracked, w.tracks().map((t) => ({ ...t, notify: false })));
   assert.equal(w.unread(T0 + 2 * MIN), 0);
@@ -133,64 +134,64 @@ test('the hub leaves when idle, also with an unread event of a track whose notif
   assert.equal(w.toasts.length, 0);
 });
 
-test('a link-only track does not take the PR its session finished before the track', () => {
+test('a link-only track does not take the PR its session finished before the track', async () => {
   const merged = { number: 7, state: 'closed', merged_at: iso(T0 - 2 * HOUR), closed_at: iso(T0 - 2 * HOUR), created_at: iso(T0 - 3 * HOUR), updated_at: iso(T0 - 2 * HOUR) };
   const w = world();
   w.track({ branch: '' });
-  w.poll(T0 + 2 * MIN, { pulls: [pull(merged)], branches: { 'claude/x': T0 } });
+  await w.poll(T0 + 2 * MIN, { pulls: [pull(merged)], branches: { 'claude/x': T0 } });
   assert.deepEqual([w.tracks()[0].active, w.tracks()[0].branch, w.kinds()], [true, '', []]);
-  w.poll(T0 + 30 * MIN, { pulls: [pull({ number: 8 }), pull(merged)], branches: { 'claude/x': T0 } });
+  await w.poll(T0 + 30 * MIN, { pulls: [pull({ number: 8 }), pull(merged)], branches: { 'claude/x': T0 } });
   assert.deepEqual([w.tracks()[0].active, w.tracks()[0].branch, w.kinds()], [true, 'claude/x', ['pr-opened']]);
   const quick = world(); // opened and merged between two looks
   quick.track({ branch: '' });
-  quick.poll(T0 + 30 * MIN, { pulls: [pull({ state: 'closed', merged_at: iso(T0 + 5 * MIN), closed_at: iso(T0 + 5 * MIN) })] });
+  await quick.poll(T0 + 30 * MIN, { pulls: [pull({ state: 'closed', merged_at: iso(T0 + 5 * MIN), closed_at: iso(T0 + 5 * MIN) })] });
   assert.ok(quick.kinds().includes('merged'));
 });
 
-test('a session tracked by its link follows the branch of its PR, however late', () => {
+test('a session tracked by its link follows the branch of its PR, however late', async () => {
   const w = world();
   w.track({ branch: '' });
-  w.poll(T0 + 20 * MIN, { pulls: [pull({ body: 'someone else' })] });
+  await w.poll(T0 + 20 * MIN, { pulls: [pull({ body: 'someone else' })] });
   assert.deepEqual([w.tracks()[0].active, w.tracks()[0].branch], [true, '']);
   const later = { pulls: [pull({ created_at: iso(T0 + 100 * MIN), updated_at: iso(T0 + 100 * MIN) })], branches: { 'claude/x': T0 + 100 * MIN } };
-  w.poll(T0 + 101 * MIN, later);
-  w.poll(T0 + 103 * MIN, later);
+  await w.poll(T0 + 101 * MIN, later);
+  await w.poll(T0 + 103 * MIN, later);
   assert.equal(w.tracks()[0].branch, 'claude/x');
   assert.deepEqual(w.kinds(), ['pr-opened']);
 });
 
-test('no PR ever: the link-only track ends with an event; with no link it ends quietly', () => {
+test('no PR ever: the link-only track ends with an event; with no link it ends quietly', async () => {
   const w = world();
   w.track({ branch: '' });
-  w.poll(T0 + ABANDON_MS - MIN);
+  await w.poll(T0 + ABANDON_MS - MIN);
   assert.deepEqual([w.tracks()[0].active, w.kinds().length], [true, 0], 'and no no-push: its branch cannot be seen');
-  w.poll(T0 + ABANDON_MS);
+  await w.poll(T0 + ABANDON_MS);
   assert.deepEqual([w.tracks()[0].active, w.kinds()], [false, ['abandoned']]);
   const n = world();
   n.track({ branch: '', url: '' });
-  n.poll(T0 + 16 * MIN);
+  await n.poll(T0 + 16 * MIN);
   assert.deepEqual([n.tracks()[0].active, n.kinds()], [false, []]);
 });
 
-test('a link-only track and another track of the same branch end up as one', () => {
+test('a link-only track and another track of the same branch end up as one', async () => {
   const api = { pulls: [pull()], branches: { 'claude/x': T0 } };
   const hand = world();
   hand.track({ branch: '' });
   hand.track({ url: '' }, T0 + 1);
-  hand.poll(T0 + 5 * MIN, api);
+  await hand.poll(T0 + 5 * MIN, api);
   assert.deepEqual(hand.tracks().map((t) => [t.branch, t.active]), [['', false], ['claude/x', true]]);
   const found = world();
   found.track({ branch: '' });
   found.track({ url: '', discoveredBy: 'w1' }, T0 + 1);
-  found.poll(T0 + 5 * MIN, api);
+  await found.poll(T0 + 5 * MIN, api);
   assert.deepEqual(found.tracks().map((t) => [t.branch, t.active]), [['claude/x', true], ['claude/x', false]]);
   assert.deepEqual(claimSiblings(found.p, REPO, { prs: {} }), []);
 });
 
-test('an urgent event left unread for 15 min is shown once on the desktop, also after its track ended', () => {
+test('an urgent event left unread for 15 min is shown once on the desktop, also after its track ended', async () => {
   const w = world();
   w.track();
-  w.poll(T0 + 2 * MIN, { pulls: [pull({ state: 'closed', merged_at: iso(T0 + MIN), closed_at: iso(T0 + MIN) })] });
+  await w.poll(T0 + 2 * MIN, { pulls: [pull({ state: 'closed', merged_at: iso(T0 + MIN), closed_at: iso(T0 + MIN) })] });
   assert.equal(w.tracks()[0].active, false);
   assert.equal(w.unread(T0 + 10 * MIN), 1, 'the hub must stay for it');
   assert.equal(w.toasts.length, 0);
@@ -201,44 +202,44 @@ test('an urgent event left unread for 15 min is shown once on the desktop, also 
   assert.ok(peekQueue(w.p, 'mine', { nowMs: T0 + 5 * HOUR }).events.every((e) => !('toastDue' in e)));
 });
 
-test('a session that closes with an urgent event unread: shown at once; one that read it: nothing', () => {
+test('a session that closes with an urgent event unread: shown at once; one that read it: nothing', async () => {
   const merged = { pulls: [pull({ state: 'closed', merged_at: iso(T0 + MIN), closed_at: iso(T0 + MIN) })] };
   const w = world();
   w.track();
-  w.poll(T0 + 2 * MIN, merged);
+  await w.poll(T0 + 2 * MIN, merged);
   w.close();
   w.unread(T0 + 3 * MIN);
   assert.match(w.toasts[0], /has ended/);
   const r = world();
   r.track();
-  r.poll(T0 + 2 * MIN, merged);
+  await r.poll(T0 + 2 * MIN, merged);
   peekQueue(r.p, 'mine', { nowMs: T0 + 3 * MIN });
   assert.equal(r.unread(T0 + 5 * HOUR), 0);
   assert.equal(r.toasts.length, 0);
 });
 
-test('no desktop notification for a branch a watch found, with notify off, or twice within the hour', () => {
+test('no desktop notification for a branch a watch found, with notify off, or twice within the hour', async () => {
   const merged = { pulls: [pull({ state: 'closed', merged_at: iso(T0 + MIN), closed_at: iso(T0 + MIN) })] };
   for (const spec of [{ discoveredBy: 'w1' }, { notify: false }]) {
     const w = world();
     w.track(spec);
-    w.poll(T0 + 2 * MIN, merged);
+    await w.poll(T0 + 2 * MIN, merged);
     assert.equal(w.unread(T0 + 5 * HOUR), 0);
     assert.equal(w.toasts.length, 0);
   }
   const w = world();
   w.track();
-  w.poll(T0 + 2 * MIN, merged);
+  await w.poll(T0 + 2 * MIN, merged);
   writeJson(w.p.tracked, w.tracks().map((t) => ({ ...t, lastToastMs: T0 })));
   assert.equal(w.unread(T0 + 30 * MIN), 1);
   assert.equal(w.unread(T0 + TOAST_EVERY_MS), 0);
   assert.equal(w.toasts.length, 1);
 });
 
-test('a silent session sets its account aside for 4 hours, and not when the account pushed today', () => {
+test('a silent session sets its account aside for 4 hours, and not when the account pushed today', async () => {
   const w = world();
   w.track();
-  w.poll(T0 + 21 * MIN);
+  await w.poll(T0 + 21 * MIN);
   assert.deepEqual(w.kinds(), ['no-push']);
   assert.ok(setAsideAccounts(w.p, T0 + 22 * MIN).a1);
   assert.deepEqual(setAsideAccounts(w.p, T0 + 21 * MIN + ASIDE_MS), {});
@@ -246,18 +247,18 @@ test('a silent session sets its account aside for 4 hours, and not when the acco
   q.track({ branch: 'claude/other', repo: 'acme/z', url: '' }, T0 - 2 * HOUR);
   writeJson(q.p.tracked, q.tracks().map((t) => ({ ...t, active: false, endedMs: T0, memo: { sawBranch: true }, view: { pushedMs: T0 - 30 * MIN } })));
   q.track();
-  q.poll(T0 + 21 * MIN);
+  await q.poll(T0 + 21 * MIN);
   assert.deepEqual(q.kinds(), ['no-push']);
   assert.deepEqual(setAsideAccounts(q.p, T0 + 21 * MIN), {});
 });
 
-test('a silent session names no cause: the note says what the other sessions of the account show', () => {
-  const noteWith = (others) => {
+test('a silent session names no cause: the note says what the other sessions of the account show', async () => {
+  const noteWith = async (others) => {
     const w = world();
     for (const [i] of others.entries()) w.track({ branch: `claude/o${i}`, repo: 'acme/z', url: '' }, T0 - 2 * HOUR);
     writeJson(w.p.tracked, w.tracks().map((t, i) => ({ ...t, ...others[i] })));
     w.track();
-    w.poll(T0 + 21 * MIN, { branches: Object.fromEntries(others.flatMap((o, i) => (o.active === false || o.gone ? [] : [[`claude/o${i}`, o.view.pushedMs]]))) });
+    await w.poll(T0 + 21 * MIN, { branches: Object.fromEntries(others.flatMap((o, i) => (o.active === false || o.gone ? [] : [[`claude/o${i}`, o.view.pushedMs]]))) });
     const e = readJson(`${w.p.queues}/mine.json`, []).find((x) => x.kind === 'no-push');
     assert.match(e.note, /cause is unknown/);
     assert.doesNotMatch(e.note, /most often|probably|lapsed/i);
@@ -265,21 +266,21 @@ test('a silent session names no cause: the note says what the other sessions of 
     return e;
   };
   const pushed = (ms, over = {}) => ({ memo: { sawBranch: true }, view: { pushedMs: ms }, ...over });
-  const quiet = noteWith([pushed(T0 - 3 * MIN), pushed(T0 - 4 * MIN)]);
+  const quiet = await noteWith([pushed(T0 - 3 * MIN), pushed(T0 - 4 * MIN)]);
   assert.match(quiet.note, /last commit or new PR of another session of account a1 was 24 min ago, and nothing since this one started, although 2 more are tracked as running: a usage limit/);
   assert.equal(quiet.account_set_aside, false);
-  assert.match(noteWith([pushed(T0 + 10 * MIN)]).note, /11 min ago, after this one started: look at this session and its repository first/);
-  assert.match(noteWith([pushed(T0 - 5 * HOUR, { active: false, endedMs: T0 })]).note, /5 h ago: its GitHub connection worked then/);
-  assert.match(noteWith([pushed(T0 - 5 * HOUR, { gone: true })]).note, /5 h ago: its GitHub connection worked then/);
+  assert.match((await noteWith([pushed(T0 + 10 * MIN)])).note, /11 min ago, after this one started: look at this session and its repository first/);
+  assert.match((await noteWith([pushed(T0 - 5 * HOUR, { active: false, endedMs: T0 })])).note, /5 h ago: its GitHub connection worked then/);
+  assert.match((await noteWith([pushed(T0 - 5 * HOUR, { gone: true })])).note, /5 h ago: its GitHub connection worked then/);
   for (const others of [[], [pushed(T0 - 30 * HOUR)], [pushed(T0 - MIN, { discoveredBy: 'x' })]]) {
-    const e = noteWith(others);
+    const e = await noteWith(others);
     assert.equal(e.account_set_aside, true);
     assert.match(e.note, /No other session of account a1 pushed in the last 24 hours.*connect-github.*is set aside/);
   }
 });
 
-test('a comment or a merge by the local side is no sign that a cloud account can push', () => {
-  const run = (lastCommitMs, { merged = false, setAsideMs = 0 } = {}) => {
+test('a comment or a merge by the local side is no sign that a cloud account can push', async () => {
+  const run = async (lastCommitMs, { merged = false, setAsideMs = 0 } = {}) => {
     const w = world();
     w.track({ branch: 'claude/other', url: '' }, T0 - 40 * HOUR);
     w.track();
@@ -289,19 +290,19 @@ test('a comment or a merge by the local side is no sign that a cloud account can
       body: '', created_at: iso(lastCommitMs), updated_at: touched, head: { ref: 'claude/other', sha: SHA, repo: { full_name: REPO } },
       ...(merged ? { state: 'closed', merged_at: touched, closed_at: touched } : {}),
     });
-    w.poll(T0 + 3 * MIN, { pulls: [pull({ ...other, updated_at: iso(lastCommitMs), state: 'open', merged_at: null, closed_at: null })], branches: { 'claude/other': lastCommitMs } });
-    w.poll(T0 + 21 * MIN, { pulls: [other], branches: merged ? {} : { 'claude/other': lastCommitMs } });
+    await w.poll(T0 + 3 * MIN, { pulls: [pull({ ...other, updated_at: iso(lastCommitMs), state: 'open', merged_at: null, closed_at: null })], branches: { 'claude/other': lastCommitMs } });
+    await w.poll(T0 + 21 * MIN, { pulls: [other], branches: merged ? {} : { 'claude/other': lastCommitMs } });
     return { note: readJson(`${w.p.queues}/mine.json`, []).find((e) => e.kind === 'no-push').note, aside: Boolean(setAsideAccounts(w.p, T0 + 22 * MIN).a1) };
   };
   for (const merged of [false, true]) {
-    const recent = run(T0 - 30 * MIN, { merged });
+    const recent = await run(T0 - 30 * MIN, { merged });
     assert.match(recent.note, merged ? /was 51 min ago: its GitHub connection worked then/ : /was 51 min ago, and nothing since this one started/);
     assert.doesNotMatch(recent.note, /after this one started/);
     assert.equal(recent.aside, false);
-    assert.match(run(T0 - 30 * HOUR, { merged }).note, /No other session of account a1 pushed in the last 24 hours/);
-    assert.equal(run(T0 - 30 * HOUR, { merged, setAsideMs: T0 + 5 * MIN }).aside, true, 'nor does it bring an account back');
+    assert.match((await run(T0 - 30 * HOUR, { merged })).note, /No other session of account a1 pushed in the last 24 hours/);
+    assert.equal((await run(T0 - 30 * HOUR, { merged, setAsideMs: T0 + 5 * MIN })).aside, true, 'nor does it bring an account back');
   }
-  assert.equal(run(T0 + 10 * MIN, { setAsideMs: T0 + 5 * MIN }).aside, false, 'a commit does');
+  assert.equal((await run(T0 + 10 * MIN, { setAsideMs: T0 + 5 * MIN })).aside, false, 'a commit does');
 });
 
 test('the refusal of an account set aside says the cause is unknown and what to check first', () => {
@@ -360,7 +361,7 @@ test('the terminal check installs nothing and says what to install', () => {
   assert.ok(!calls.some((c) => /venv|pip/.test(c)));
 });
 
-test('a branch the watch found is no session while another tracked branch or the base holds all its commits', () => {
+test('a branch the watch found is no session while another tracked branch or the base holds all its commits', async () => {
   const [OLD, NEW, MOVED] = ['b', 'c', 'd'].map((x) => x.repeat(40));
   const shown = (w) => { writeState(w.p, {}, T0); return readJson(w.p.state, {}).rows.filter((r) => r.active).map((r) => r.branch).sort(); };
   const asked = [];
@@ -369,31 +370,31 @@ test('a branch the watch found is no session while another tracked branch or the
   w.track();
   w.track({ branch: 'claude/x-2', url: '', discoveredBy: 'w1' });
   const at = (sha) => ({ branches: { 'claude/x': { at: T0, sha: NEW }, 'claude/x-2': { at: T0, sha } }, compare });
-  w.poll(T0 + 2 * MIN, at(OLD));
+  await w.poll(T0 + 2 * MIN, at(OLD));
   assert.deepEqual(shown(w), ['claude/x']);
-  w.poll(T0 + 61 * MIN, at(OLD));
+  await w.poll(T0 + 61 * MIN, at(OLD));
   assert.deepEqual(w.kinds(), ['stalled'], 'only of the real session');
   assert.deepEqual(asked, [`HEAD...${OLD}`, `${NEW}...${OLD}`], 'not asked again while the branch stands still');
-  w.poll(T0 + 62 * MIN, { ...at(OLD), pulls: [pull({ state: 'closed', merged_at: iso(T0 + 61 * MIN), closed_at: iso(T0 + 61 * MIN), head: { ref: 'claude/x', sha: NEW, repo: { full_name: REPO } } })] });
+  await w.poll(T0 + 62 * MIN, { ...at(OLD), pulls: [pull({ state: 'closed', merged_at: iso(T0 + 61 * MIN), closed_at: iso(T0 + 61 * MIN), head: { ref: 'claude/x', sha: NEW, repo: { full_name: REPO } } })] });
   assert.deepEqual(shown(w), [], 'nor when the branch that held it is merged');
-  w.poll(T0 + 63 * MIN, at(MOVED));
+  await w.poll(T0 + 63 * MIN, at(MOVED));
   assert.deepEqual(shown(w), ['claude/x-2'], 'a commit of its own makes it a session');
 
-  const base = (over, how) => { const b = world(); b.track({ url: '', discoveredBy: 'w1', ...over }); b.poll(T0 + 40 * MIN, { branches: { 'claude/x': T0 }, compare: how }); return shown(b); };
-  assert.deepEqual(base({}, () => 'identical'), []);
-  assert.deepEqual(base({ discoveredBy: undefined }, () => 'identical'), ['claude/x'], 'a session started here is always shown');
-  assert.deepEqual(base({}, () => { throw new Error('gh: Server Error (HTTP 502)'); }), ['claude/x'], 'no answer hides nothing and fails no poll');
+  const base = async (over, how) => { const b = world(); b.track({ url: '', discoveredBy: 'w1', ...over }); await b.poll(T0 + 40 * MIN, { branches: { 'claude/x': T0 }, compare: how }); return shown(b); };
+  assert.deepEqual(await base({}, () => 'identical'), []);
+  assert.deepEqual(await base({ discoveredBy: undefined }, () => 'identical'), ['claude/x'], 'a session started here is always shown');
+  assert.deepEqual(await base({}, () => { throw new Error('gh: Server Error (HTTP 502)'); }), ['claude/x'], 'no answer hides nothing and fails no poll');
 
   const gone = world();
   gone.track({ url: '', discoveredBy: 'w1' });
-  gone.poll(T0 + 2 * MIN, { branches: { 'claude/x': T0 }, compare: () => 'behind' });
-  gone.poll(T0 + 4 * MIN, {});
+  await gone.poll(T0 + 2 * MIN, { branches: { 'claude/x': T0 }, compare: () => 'behind' });
+  await gone.poll(T0 + 4 * MIN, {});
   writeState(gone.p, {}, T0 + 4 * MIN);
   assert.deepEqual([gone.kinds(), readJson(gone.p.state, {}).rows], [[], []], 'its deletion is no news either');
 
   const twins = world();
   for (const branch of ['claude/x', 'claude/y']) twins.track({ branch, url: '', discoveredBy: 'w1' });
-  twins.poll(T0 + 2 * MIN, { branches: { 'claude/x': T0, 'claude/y': T0 } });
+  await twins.poll(T0 + 2 * MIN, { branches: { 'claude/x': T0, 'claude/y': T0 } });
   assert.deepEqual(shown(twins), ['claude/x'], 'one of two equal branches');
 });
 

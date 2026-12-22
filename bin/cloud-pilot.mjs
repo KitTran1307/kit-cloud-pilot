@@ -9,7 +9,7 @@
 //   cloud-pilot wait [--max-min 240]          wait for this session's events (one JSON line); run in the background
 //   cloud-pilot take [--settle-sec 60] [--hold | --ack]  this session's events now, no waiting (for a plugin such as kit-cloud)
 //   cloud-pilot account [--ok <name>]         accounts set aside after a no-push; --ok once the cause is fixed
-//   cloud-pilot status [--json] | untrack --id <id> | dismiss --id <id> | --repo o/n --pr N | stop | doctor
+//   cloud-pilot status [--all] [--json] | untrack --id <id> | dismiss --id <id> | --repo o/n --pr N | stop | doctor
 //   cloud-pilot channel keygen|fingerprint|setup <repo>|ask|wait   signed question channel
 //   cloud-pilot questions --repo owner/name --pr N [--all]   open questions with their question_sha256
 //   cloud-pilot answer --repo owner/name --pr N --id <id> --question-sha256 <hash> --answer "<text>"

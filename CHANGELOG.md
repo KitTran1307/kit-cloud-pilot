@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.20.0
+
+- **News from GitHub arrives on time again.** The hub reads your repositories side by side: a round that took minutes on a
+  busy computer now fits its 2-minute interval, and one repository that does not answer no longer delays the others.
+- **Old news says so.** `cloud-pilot status` and `/pilot doctor` tell you when the last look at GitHub is older than it
+  should be, and which repository it is.
+- **A shorter `status`.** What runs comes first, and finished rows that another session follows are left out.
+  `cloud-pilot status --all` shows everything.
+
 ## 1.19.1
 
 - **A cloud session that pushes nothing is no longer blamed on a lapsed GitHub connection.** The `no-push` event and the

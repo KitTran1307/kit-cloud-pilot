@@ -112,7 +112,7 @@ Merging a cloud PR on your machine instead of on GitHub: push the merged default
 branch. Deleting the branch first closes the PR unmerged on GitHub; the hub still reports `merged` with `landed: true`
 once the head is in the base branch, but GitHub shows the PR as closed.
 
-`cloud-pilot status` lists every tracked session; `cloud-pilot untrack --id <id>` drops one;
+`cloud-pilot status` lists the tracked sessions (`--all`: also finished rows followed elsewhere; an `Outdated:` line means GitHub was last read that long ago, so check the PR itself before relying on a row); `cloud-pilot untrack --id <id>` drops one;
 `cloud-pilot watch --repo owner/name` tracks every new `claude/*` branch of a repo by itself.
 
 ## Racing and transfer (orchestrator mode)

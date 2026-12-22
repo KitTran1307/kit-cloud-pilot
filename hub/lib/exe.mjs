@@ -3,6 +3,7 @@
 // so a checkout that holds a `gh.exe` or `git.exe` at its root would run it. Two defences, used together:
 //   - resolveExe(name): the full path of `name` found on PATH, skipping relative entries and the current folder;
 //   - safeCwd(): the folder a child process starts in, the home folder, never a repository.
+import { execFile } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -62,4 +63,34 @@ export function resolveSystemExe(name, { env = process.env, platform = process.p
   } else if (platform === 'darwin' && name === 'osascript') fixed = '/usr/bin/osascript';
   if (fixed && exists(fixed)) return fixed;
   return resolveExe(name, { env, platform });
+}
+
+/**
+ * Runs a program without blocking the hub: resolves its stdout, rejects with `stdout`, `stderr` and `code` on the error.
+ * A run ended by its timeout has the code ETIMEDOUT and says so in words (Node's own message names only the command).
+ */
+export function runAsync(name, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const child = execFile(resolveExe(name), args, { encoding: 'utf8', windowsHide: true, maxBuffer: 1 << 26, ...opts, cwd: safeCwd() }, (err, stdout, stderr) => {
+      if (!err) { resolve(stdout); return; }
+      if (err.killed && err.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') Object.assign(err, { code: 'ETIMEDOUT', message: `${name} timed out after ${Math.round((opts.timeout ?? 0) / 1000)} s` });
+      reject(Object.assign(err, { stdout, stderr }));
+    });
+    child.stdin?.on('error', () => {});
+    child.stdin?.end();
+  });
+}
+
+/** At most `n` jobs at once, the rest wait in order: slots(job) resolves what the job does. */
+export function makeSlots(n) {
+  let free = n;
+  const waiting = [];
+  return async (job) => {
+    if (free > 0) free -= 1;
+    else await new Promise((resolve) => { waiting.push(resolve); });
+    try { return await job(); } finally {
+      const next = waiting.shift();
+      if (next) next(); else free += 1;
+    }
+  };
 }

@@ -92,7 +92,7 @@ cloud-pilot wait                                         # in the background: re
 | `track --repo o/n [--branch] [--url] [--title]` | Track a session started elsewhere (web, desktop app) |
 | `watch --repo o/n` / `unwatch` | Track every new `claude/*` branch of a repo by itself |
 | `wait [--max-min 240]` | Wait for this session's events; one JSON line |
-| `status [--json]`, `untrack --id`, `stop`, `doctor` | What is tracked, first what waits for someone (a question, a failed CI, a session `silent 2 h 20 min`); stop tracking; stop the hub; check the machine |
+| `status [--all] [--json]`, `untrack --id`, `stop`, `doctor` | What is tracked, first what waits for someone (a question, a failed CI, a session `silent 2 h 20 min`), then what runs, then what ended (`--all`: also rows followed elsewhere), and how old the last look is when it is late; stop tracking; stop the hub; check the machine |
 | `channel setup <repo> --write`, `channel keygen` | Let a repo's cloud sessions ask you questions ([channel/README.md](channel/README.md)) |
 | `nudge --id <trackId>` or `--repo o/n --pr N` `[--text]` | Send a message to a tracked cloud session now (default: a status check); prints `{sent, session_url, reason}` |
 | `race --brief-file <f> [--n 2..3]`, `race check/abort/status --race <id>`, `race settle --race <id> --winner <n>`, `race --transfer-from <id>` | Run 2 or 3 sessions on one hard task and keep the first verified fix, or hand a stuck task to a fresh session ([start/README.md](start/README.md#racing-and-transfer)) |

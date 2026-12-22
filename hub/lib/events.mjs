@@ -394,7 +394,7 @@ function repoTrack(track, prev, now, nowMs) {
   }
   const r = now.release;
   const br = prev.release;
-  if (r && !r.error && r.ahead > 0 && r.buildsApps && (!br || br.main !== r.main)) {
+  if (r && !r.error && r.ahead > 0 && r.buildsApps && br && !br.error && br.main !== r.main) {
     events.push(ev(track, 'needs-release', { main: r.main, release: r.release, ahead: r.ahead }, true));
   }
   return { events, memo, active: true, view: repoView(now) };

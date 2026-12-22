@@ -28,3 +28,16 @@ test('a run that outlasts its limit is slow, not a missing Node', async ($, on) 
   expect(text).toMatch(/did not finish/)
   expect(text).not.toMatch(/Install Node/)
 })
+
+test('doctor passes on how old the last look is; status --all reaches the CLI', async ($, on) => {
+  const ran: string[][] = []
+  on('clock.now', () => ({ value: 0 }))
+  on('process.run', (_, e) => {
+    ran.push(e.argv.slice(2))
+    return { value: { exitCode: 0, stdout: '{"ok":true,"node":"v22","gh":"2","dir":"/d","running":true,"problems":[],"note":"the last complete look at GitHub was 6 min ago"}\n', stderr: '' } }
+  })
+  expect((await $.command.run(run)).text).toMatch(/Note: the last complete look at GitHub was 6 min ago\.$/)
+  await $.command.run({ command: 'pilot', args: 'status --all' })
+  await $.command.run({ command: 'pilot', args: 'status' })
+  expect(ran).toEqual([['doctor'], ['status', '--all'], ['status']])
+})

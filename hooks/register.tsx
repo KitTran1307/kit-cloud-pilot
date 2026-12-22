@@ -46,16 +46,17 @@ async function runCli($: EngineInterface, args: string[], timeoutMs = 30_000): P
 
 /** doctor's JSON line in plain words; anything else as it came. */
 export function doctorText(out: string): string {
-  let d: { ok?: unknown; node?: unknown; gh?: unknown; dir?: unknown; running?: unknown; problems?: unknown }
+  let d: { ok?: unknown; node?: unknown; gh?: unknown; dir?: unknown; running?: unknown; problems?: unknown; note?: unknown }
   try { d = JSON.parse(out) } catch { return out }
   if (d?.ok !== true) return Array.isArray(d?.problems) ? `cloud-pilot needs:\n${d.problems.map(p => `- ${p}`).join('\n')}` : out
-  return `cloud-pilot is ready: node ${d.node}, gh ${d.gh} signed in. Data: ${d.dir}. Hub ${d.running ? 'running' : 'not running (starts when something is tracked)'}.`
+  const note = typeof d.note === 'string' && d.note ? ` Note: ${d.note}.` : ''
+  return `cloud-pilot is ready: node ${d.node}, gh ${d.gh} signed in. Data: ${d.dir}. Hub ${d.running ? 'running' : 'not running (starts when something is tracked)'}.${note}`
 }
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     try {
-      await $.command.register({ name: 'pilot', description: 'cloud-pilot: tracked cloud sessions, doctor, help', argumentHint: '[status | doctor | help]' })
+      await $.command.register({ name: 'pilot', description: 'cloud-pilot: tracked cloud sessions, doctor, help', argumentHint: '[status [--all] | doctor | help]' })
       const dir = await dataDir($)
       await $.fs.write(`${dir}/install.json`, JSON.stringify({
         root: $.plugin.root, cli: cliPath($.plugin.root), version: await pluginVersion($), updatedMs: await $.clock.now(),
@@ -68,7 +69,7 @@ export const register: Register = on => {
     const verb = String(e.args ?? '').trim().split(/\s+/)[0]?.toLowerCase() || 'status'
     if (verb === 'doctor') return { text: doctorText(await runCli($, ['doctor'], DOCTOR_TIMEOUT_MS)) }
     if (verb === 'help') return { text: await runCli($, ['help']) }
-    if (verb === 'status') return { text: await runCli($, ['status']) }
-    return { text: 'Usage: /pilot [status | doctor | help]' }
+    if (verb === 'status') return { text: await runCli($, String(e.args).includes('--all') ? ['status', '--all'] : ['status']) }
+    return { text: 'Usage: /pilot [status [--all] | doctor | help]' }
   })
 }

@@ -12,49 +12,49 @@ const http = (code) => ({ out: `HTTP/2.0 ${code} X\n\n{}`, err: `gh: HTTP ${code
 const seq = (...answers) => { const calls = []; return { calls, run: (args) => { calls.push(args); return answers[Math.min(calls.length, answers.length) - 1]; } }; };
 const mk = (run, extra = {}) => makeApi(file(), { run, save: false, sleep: () => {}, ...extra });
 
-test('a gh run that timed out never counts as an answer, even with a cut-off body', () => {
+test('a gh run that timed out never counts as an answer, even with a cut-off body', async () => {
   const s = seq({ out: 'HTTP/2.0 200 OK\netag: "x"\n\n{"a":"unterminated', err: 'timed out', broken: true });
-  assert.throws(() => mk(s.run).get('repos/a/b/pulls'), /failed/);
+  await assert.rejects(mk(s.run).get('repos/a/b/pulls'), /failed/);
   const s2 = seq({ out: 'HTTP/2.0 200 OK\n\n[1,', err: 'maxBuffer' });
-  assert.throws(() => mk(s2.run).get('repos/a/b/pulls'), /failed/);
+  await assert.rejects(mk(s2.run).get('repos/a/b/pulls'), /failed/);
 });
 
-test('a 502 then a 200: one retry, answered', () => {
+test('a 502 then a 200: one retry, answered', async () => {
   const slept = [];
   const s = seq(http(502), ok([1]));
-  assert.deepEqual(mk(s.run, { sleep: (ms) => slept.push(ms) }).get('repos/a/b/pulls'), [1]);
+  assert.deepEqual(await mk(s.run, { sleep: (ms) => slept.push(ms) }).get('repos/a/b/pulls'), [1]);
   assert.equal(s.calls.length, 2);
   assert.deepEqual(slept, [2000]);
 });
 
-test('error connecting is retried once, then thrown', () => {
+test('error connecting is retried once, then thrown', async () => {
   const s = seq({ out: '', err: 'error connecting to api.github.com' });
-  assert.throws(() => mk(s.run).get('repos/a/b/pulls'), /error connecting/);
+  await assert.rejects(mk(s.run).get('repos/a/b/pulls'), /error connecting/);
   assert.equal(s.calls.length, 2);
 });
 
-test('503 twice throws after exactly two calls; a 404 is not retried', () => {
+test('503 twice throws after exactly two calls; a 404 is not retried', async () => {
   const s = seq(http(503));
-  assert.throws(() => mk(s.run).get('repos/a/b/pulls'), /503/);
+  await assert.rejects(mk(s.run).get('repos/a/b/pulls'), /503/);
   assert.equal(s.calls.length, 2);
   const n = seq(http(404));
-  assert.equal(mk(n.run).get('repos/a/b/pulls'), null);
+  assert.equal(await mk(n.run).get('repos/a/b/pulls'), null);
   assert.equal(n.calls.length, 1);
 });
 
-test('a compare answer is cut to the fields read, also from the cache on a 304', () => {
+test('a compare answer is cut to the fields read, also from the cache on a 304', async () => {
   const big = { status: 'ahead', ahead_by: 2, behind_by: 0, files: Array.from({ length: 300 }, (_, i) => ({ filename: 'f' + i, patch: 'x'.repeat(600) })) };
   const s = seq(ok(big), { out: 'HTTP/2.0 304 Not Modified\n\n', err: 'HTTP 304' });
   const api = mk(s.run);
   const p = 'repos/a/b/compare/main...abc?per_page=1';
-  assert.deepEqual(api.get(p), { status: 'ahead', ahead_by: 2, behind_by: 0 });
-  assert.deepEqual(api.get(p), { status: 'ahead', ahead_by: 2, behind_by: 0 });
+  assert.deepEqual(await api.get(p), { status: 'ahead', ahead_by: 2, behind_by: 0 });
+  assert.deepEqual(await api.get(p), { status: 'ahead', ahead_by: 2, behind_by: 0 });
   assert.equal(api.stats.notModified, 1);
 });
 
-test('other calls keep their whole body', () => {
+test('other calls keep their whole body', async () => {
   const body = { status: 'x', files: [1] };
-  assert.deepEqual(mk(seq(ok(body)).run).get('repos/a/b/pulls/1'), body);
+  assert.deepEqual(await mk(seq(ok(body)).run).get('repos/a/b/pulls/1'), body);
 });
 
 const T0 = Date.parse('2026-11-05T10:00:00Z');

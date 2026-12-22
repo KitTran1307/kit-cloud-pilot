@@ -13,7 +13,7 @@ cloud-pilot watch --repo owner/name          # track each new claude/* branch of
 cloud-pilot unwatch --repo owner/name
 cloud-pilot track-repo --repo owner/name [--release-tree <clean checkout>]   # events for every claude/* PR
 cloud-pilot untrack --id <id>
-cloud-pilot status [--json]
+cloud-pilot status [--all] [--json]          # what waits for someone, what runs, what ended; --all also rows followed elsewhere
 cloud-pilot doctor                           # node, git, gh and its login, claude, a terminal for it: one JSON line
 cloud-pilot stop
 bash hub-wait.sh [--max-min 240] [--settle-sec 60]   # wait for this session's events (run in the background)
@@ -27,7 +27,13 @@ sets in its tool shells. `track`, `watch` and `wait` start the hub when it is no
 
 ## What it does on each round (every 2 minutes; 5 when every session has been quiet for 30 minutes)
 
-- One cached PR-list call per repo (only the fields it needs are kept). Every GET goes through `gh api -i` with an ETag, so an unchanged answer is a 304
+- Repos are read side by side, at most 6 `gh` at once, and each one's news is told and shown as soon as it is read. A repo
+  that answers slowly or not at all holds up no other: the next round starts on time without it. The hub's own work (heartbeat,
+  `stop`, unread events) and its sends to cloud sessions go on during a round, and the release check's `git fetch` runs beside it.
+- When the last complete look is older than the interval allows (90 s of slack), `status` and `doctor` say how old it is;
+  `status` also names a repo whose own last answer is that old. In `status --json` this is `look` and `behind`.
+- One cached PR-list call per repo (only the fields it needs are kept) and one that lists its `claude/*` branches; a branch that
+  did not move costs no call of its own. Every GET goes through `gh api -i` with an ETag, so an unchanged answer is a 304
   that GitHub does not count against the rate limit. Comments are re-read only when a PR changed, CI only while it can
   still change.
 - Each repo is read with its owner's own `gh` login when `gh` holds several accounts, else the active one. Tokens stay
