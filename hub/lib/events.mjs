@@ -3,10 +3,10 @@
 // Text that comes from GitHub (PR titles, bodies, comments, questions, the names of a PR's files) travels only in
 // `untrusted_*` fields: it is data for the waking session to weigh, never an instruction.
 import { currentPr } from './poll.mjs';
-import { RECONNECT_URL } from './accounts.mjs';
 import { sessionIdOf } from './send.mjs';
 
 export const QUIET_MS = 60 * 60_000; // branch track: no push/PR activity this long -> "stalled" (once per activity time)
+export const SILENT_MS = 30 * 60_000; // the status views call an unfinished session silent after this long without a sign of it
 export const REPO_QUIET_MS = 45 * 60_000; // repo track: an open PR idle this long -> "quiet"
 export const ABANDON_MS = 4 * 3600_000; // no PR open and no activity this long -> "abandoned", the track stops
 export const OPEN_PR_ABANDON_MS = 72 * 3600_000; // an open PR waiting (review, a question) is watched this long
@@ -47,6 +47,13 @@ export const ASK_REMIND_MAX = 8;
 // An answer signed for an earlier head of the PR is reported once the current head has stood this long: a session that
 // is still working keeps pushing (it read its answer before), one that waits on an answer it cannot accept does not.
 export const STALE_SETTLE_MS = 5 * 60_000;
+
+// "45 min", "2 h 20 min", "3 d 4 h".
+export function span(ms) {
+  const min = Math.round(ms / 60000);
+  const [big, unit, small, sub] = min < 60 ? [min, 'min'] : min < 1440 ? [Math.floor(min / 60), 'h', min % 60, 'min'] : [Math.floor(min / 1440), 'd', Math.floor(min / 60) % 24, 'h'];
+  return `${big} ${unit}${small ? ` ${small} ${sub}` : ''}`;
+}
 
 const max = (...xs) => Math.max(...xs.filter(Number.isFinite));
 
@@ -240,7 +247,7 @@ function branchTrack(track, now, nowMs) {
     if (!active && linked) {
       events.push(ev(track, 'abandoned', { idle_min: Math.round(idle / 60000), note: 'No new pull request of this cloud session showed up, and its branch is not known. Look at the session itself (url); to follow it again, track it with --branch.' }, true));
     }
-    const view = active ? { state: idle < 30 * 60_000 ? 'working' : 'silent', detail: idle < FRESH_MS ? 'just started' : 'no PR yet' }
+    const view = active ? (idle < SILENT_MS ? { state: 'working', detail: idle < FRESH_MS ? 'just started' : 'no PR yet' } : { state: 'silent', detail: `silent ${span(idle)} (no PR yet)` })
       : linked ? { state: 'abandoned', detail: `abandoned (${Math.round(idle / 3600000)} h idle)` } : { state: 'untracked', detail: 'no branch to watch' };
     return { events, memo, active, view: { ...view, lastActivityMs: track.createdMs } };
   }
@@ -292,7 +299,7 @@ function branchTrack(track, now, nowMs) {
         minutes: Math.round(age / 60000),
         ...(account ? { account } : {}),
         ...(track.briefFile ? { brief_file: track.briefFile } : {}),
-        note: `Nothing reached GitHub since this cloud session started: no branch, commit or PR. Most often the account that started it lost its GitHub connection on claude.ai (reconnect at ${RECONNECT_URL}); it can also be a missing Claude GitHub App on this repository, a prompt waiting on the session's own page, or a first push that is simply late (a long first build). Take the work over locally if the person's rules say so${track.briefFile ? ' (the brief is in brief_file)' : ''}; then stop the cloud session so it does not push later.`,
+        note: `Nothing reached GitHub since this cloud session started: no branch, commit or PR. The cause is unknown. Read the session's page or log first: a usage limit, a prompt waiting for an answer, an error, or a first push that is simply late (a long first build). Then check that the Claude GitHub App is on this repository and that the account's GitHub connection works. Take the work over locally if the person's rules say so${track.briefFile ? ' (the brief is in brief_file)' : ''}; then stop the cloud session so it does not push later.`,
       }, true));
     }
     const limit = pr ? OPEN_PR_ABANDON_MS : ABANDON_MS;
@@ -313,16 +320,21 @@ function branchTrack(track, now, nowMs) {
       else if (pr) {
         // draft / ready / quiet tell the band whose move it is: a draft or a PR still being touched is the cloud's, a PR
         // told as ready-to-merge (still mergeable, same head) is the local session's; quiet = untouched READY_QUIET_MS
-        // and not ready (blocked by a review, behind its base...): the band cannot say the cloud is still at it.
-        const ready = mergeable(pr, nowMs) && memo.ready === pr.headSha;
+        // (a draft: SILENT_MS) and not ready: the band cannot say the cloud is still at it.
+        const merging = memo.mergeableSince?.head === pr.headSha; // readyEvent's clock: ready, or about to be told so
+        const ready = merging && memo.ready === pr.headSha;
+        // A check that runs explains a longer silence, not an endless one.
+        const silent = !merging && idle >= (pr.ci === 'pending' ? QUIET_MS : SILENT_MS);
+        const facts = [pr.draft && 'draft', { pending: 'CI running', failure: 'CI failed', success: 'CI passed' }[pr.ci], pr.mergeState === 'dirty' && 'conflicts'].filter(Boolean);
+        // The band cuts the detail at 16 to 26 characters, so the silence comes first; a failed CI, the cause, before it.
+        const words = ready ? ['ready to merge'] : !silent ? facts : pr.ci === 'failure' ? ['CI failed', `silent ${span(idle)}`, ...facts.filter((f) => f !== 'CI failed')] : [`silent ${span(idle)}`, ...facts];
         view = {
-          state: 'pr',
-          // "ready to merge" stands for "CI passed": the band's detail column is 16 to 26 wide.
-          detail: ready ? `PR #${pr.number} · ready to merge` : `PR #${pr.number}${pr.draft ? ' · draft' : ''}${pr.ci === 'pending' ? ' · CI running' : pr.ci === 'failure' ? ' · CI failed' : pr.ci === 'success' ? ' · CI passed' : ''}${pr.mergeState === 'dirty' ? ' · conflicts' : ''}`,
-          ...(pr.state === 'open' ? { draft: Boolean(pr.draft), ready, quiet: !ready && idle >= READY_QUIET_MS } : {}),
+          state: silent && pr.ci !== 'failure' ? 'silent' : 'pr',
+          detail: [`PR #${pr.number}`, ...words].join(' · '),
+          draft: Boolean(pr.draft), ready, quiet: !ready && idle >= (pr.draft ? SILENT_MS : READY_QUIET_MS),
         };
       }
-      else if (idle >= 30 * 60_000) view = { state: 'silent', detail: br?.exists ? `silent ${mins} min` : `silent ${mins} min (nothing pushed)` };
+      else if (idle >= SILENT_MS) view = { state: 'silent', detail: `silent ${span(idle)}${br?.exists ? '' : ' (nothing pushed)'}` };
       else view = { state: 'working', detail: br?.exists ? `pushed ${mins} min ago` : 'just started' };
     }
   }
@@ -422,5 +434,10 @@ export function trackEvents(track, prev, now, nowMs) {
   if (track.kind === 'repo' && track.discover) {
     return { events: [], memo: { ...(track.memo ?? {}), baselined: true }, active: true, view: { ...repoView(now), detail: `watching · ${repoView(now).detail}` } };
   }
-  return track.kind === 'repo' ? repoTrack(track, prev, now, nowMs) : branchTrack(track, now, nowMs);
+  if (track.kind === 'repo') return repoTrack(track, prev, now, nowMs);
+  const r = branchTrack(track, now, nowMs);
+  // No session of its own (poll.mjs containedBranches): no news and no row, until it has a commit of its own; nor when
+  // such a branch is deleted.
+  const wasContained = r.view.state === 'gone' && track.view?.contained && !track.claimed;
+  return now.contained?.[track.id] || wasContained ? { ...r, events: [], view: { ...r.view, contained: true } } : r;
 }

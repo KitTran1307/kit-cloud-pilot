@@ -32,7 +32,7 @@ import { sessionIdOf } from './lib/send.mjs';
 import { resolveExe, safeCwd } from './lib/exe.mjs';
 import { loadPublicKey } from './lib/asks.mjs';
 import { setting } from './lib/config.mjs';
-import { ASIDE_MS, setAside, setAsideOf, clearAside, clearAsideLocked, setAsideAccounts } from './lib/accounts.mjs';
+import { ASIDE_MS, setAside, setAsideOf, clearAside, clearAsideLocked, setAsideAccounts, silenceEvidence } from './lib/accounts.mjs';
 import { publicKeyPath } from '../channel/keys.mjs';
 import { resolveClaude } from '../start/lib.mjs';
 import { checkTerminal } from '../start/runner.mjs';
@@ -471,10 +471,18 @@ function cmdStatus(p, flags) {
   const updated = at ? (at.toDateString() === new Date().toDateString() ? at.toLocaleTimeString() : at.toLocaleString()) : '-';
   console.log(`cloud-pilot hub: ${hub ? `running (pid ${hub.pid})` : 'not running'} · updated ${updated}`);
   for (const [repo, message] of Object.entries(state.errors ?? {})) console.log(`Error: ${repo}: ${plainError(message)}`);
-  for (const r of state.rows ?? []) {
+  // Silent, asking or with a failed CI: these wait for someone and come first.
+  const rows = state.rows ?? [];
+  const waits = (r) => r.active && (r.state === 'silent' || r.state === 'question' || r.ci === 'failure');
+  const print = (r) => {
     console.log(`${r.active ? '*' : '-'} ${String(r.account).padEnd(7)} ${r.repo.padEnd(34)} ${(r.branch || (r.kind === 'repo' ? '(whole repo)' : '(no branch)')).padEnd(30)} ${r.detail ?? ''}  ${r.url ?? ''}`);
-  }
-  if (!(state.rows ?? []).length) console.log('No cloud sessions are tracked.');
+  };
+  const first = rows.filter(waits);
+  if (first.length) console.log('Needs attention:');
+  first.forEach(print);
+  if (first.length && first.length < rows.length) console.log('Others:');
+  rows.filter((r) => !waits(r)).forEach(print);
+  if (!rows.length) console.log('No cloud sessions are tracked.');
 }
 
 // ---- the daemon -----------------------------------------------------------------------------------------------------
@@ -492,7 +500,7 @@ function liveWaiters(p, aliveFn = isAlive) {
 
 export function writeState(p, extra = {}, nowMs = Date.now(), aliveFn = isAlive) {
   const rows = readJson(p.tracked, [])
-    .filter((t) => t.active || nowMs - (t.endedMs ?? t.createdMs) < VIEW_FINISHED_MS)
+    .filter((t) => (t.active || nowMs - (t.endedMs ?? t.createdMs) < VIEW_FINISHED_MS) && !(t.view?.contained && !t.claimed))
     .map((t) => ({
       id: t.id, kind: t.kind, repo: t.repo, branch: t.branch, url: t.url, title: trackTitle(t) ?? t.title, active: t.active,
       ...(t.discover ? { discover: true } : {}), ...(t.discoveredBy && !t.claimed ? { discovered: true } : {}),
@@ -543,7 +551,6 @@ export function ownerDeaf(p, t, nowMs = Date.now()) {
   const ats = q.filter((e) => e.urgent && !isInfoEvent(e) && (ASK_KINDS.has(e.kind) || e.handed_over || !found.has(e.trackId))).map((e) => e.at).filter(Number.isFinite);
   return ats.length > 0 && nowMs - Math.min(...ats) >= DEAF_MS;
 }
-export const PUSH_PROOF_MS = 24 * 3600_000; // a push this recent shows that the account's GitHub connection works
 export const PARK_REPO_AFTER_MS = 12 * 3600_000; // a repo track with nobody alive this long stops (no endless polling)
 
 // Call inside withLock: deliver a track's events (owner, heir, or orphaned + a rate-limited toast).
@@ -719,19 +726,21 @@ export function pollOnce(p, {
         const account = t.owner?.account;
         const noPush = r.events.find((e) => e.kind === 'no-push');
         if (account && noPush) {
-          // Another session of the same account pushed within PUSH_PROOF_MS: the account reaches GitHub, so this
-          // silence is something else (a late first push, a prompt on its page) and the account is not set aside.
-          const proof = list.find((x) => x.id !== t.id && !x.discoveredBy && x.owner?.account === account && x.memo?.sawBranch
-            && nowMs - (x.view?.pushedMs ?? 0) < PUSH_PROOF_MS);
-          if (!proof && setAside(p, account, { repo: t.repo, branch: t.branch, url: t.url, title: trackTitle(t) ?? t.title, trackId: t.id }, nowMs)) {
+          // An account that reached GitHub lately is not set aside: this silence is something else.
+          const evidence = silenceEvidence(list, t, nowMs);
+          noPush.note += ` ${evidence.text}`;
+          if (!evidence.reaches && setAside(p, account, { repo: t.repo, branch: t.branch, url: t.url, title: trackTitle(t) ?? t.title, trackId: t.id }, nowMs)) {
             log(p, `account ${account} set aside: ${t.repo} ${t.branch} pushed nothing`);
           }
           const aside = Boolean(setAsideOf(p, account, nowMs));
           noPush.account_set_aside = aside;
-          if (aside) noPush.note += ` Account ${account} is set aside: cloud-pilot start refuses it until one of its sessions pushes, until the person reconnects GitHub and runs cloud-pilot account --ok ${account}, or for ${ASIDE_MS / 3600_000} h. Do not start this task in the cloud again meanwhile.`;
+          if (aside) noPush.note += ` Account ${account} is set aside: cloud-pilot start refuses it until one of its sessions pushes, until the person has found the cause and runs cloud-pilot account --ok ${account}, or for ${ASIDE_MS / 3600_000} h. Do not start this task in the cloud again meanwhile.`;
         }
         // Level-triggered: any push by a session of a set-aside account, after it was set aside, brings it back.
-        const pushedMs = Math.max(now.branches?.[t.branch]?.exists ? (now.branches[t.branch].tipMs ?? 0) : 0, now.prs?.[t.branch]?.updatedMs ?? 0);
+        // Only a commit or a new PR counts: a comment or a merge by the local side moves the PR's updated_at too.
+        const tipMs = now.branches?.[t.branch]?.exists ? (now.branches[t.branch].tipMs ?? 0) : 0;
+        const prMs = toMsOf(now.prs?.[t.branch]?.createdAt) || 0;
+        const pushedMs = Math.max(tipMs, prMs, tipMs ? 0 : t.view?.pushedMs ?? 0); // a branch deleted since still counts for its account
         if (r.memo.sawBranch && pushedMs) r.view = { ...r.view, pushedMs };
         const entry = account && !t.discoveredBy ? setAsideOf(p, account, nowMs) : null;
         if (entry && r.memo.sawBranch && pushedMs > (entry.sinceMs ?? Infinity) && clearAside(p, account, nowMs)) {
@@ -1150,7 +1159,7 @@ export function main(argv, p = paths()) {
       cmdTake(p, flags);
       return;
     case 'account': {
-      // cloud-pilot account: the accounts set aside; --ok <name>: GitHub is reconnected, cloud sessions may start again.
+      // cloud-pilot account: the accounts set aside; --ok <name>: the cause is found, cloud sessions may start again.
       if (flags.ok !== undefined) {
         const name = typeof flags.ok === 'string' ? flags.ok.trim() : '';
         if (!name) { console.log(JSON.stringify({ ok: false, error: 'name the account: cloud-pilot account --ok <name> (see cloud-pilot account)' })); process.exitCode = 1; return; }

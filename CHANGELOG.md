@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.19.1
+
+- **A cloud session that pushes nothing is no longer blamed on a lapsed GitHub connection.** The `no-push` event and the
+  refusal of an account set aside now say the cause is unknown and what to look at first. The event adds what the
+  account's other sessions show: a commit or new pull request since then (look at this session first), all quiet too (a
+  usage limit looks like that), or nothing in 24 hours. A comment or a merge from your computer no longer counts as a
+  sign that the account can push.
+- **A silent session says so.** With no sign of it for 30 minutes (an hour while its checks run), a cloud session shows
+  `silent 2 h 20 min`, also when it left a draft pull request. `cloud-pilot status` lists silent, asking and failed
+  sessions first, under "Needs attention".
+- **No rows for branches that hold nothing of their own.** A watched branch whose commits are all in the default branch or
+  in another tracked branch is no longer listed or reported.
+- The README picture that did not load is now text.
+
 ## 1.19.0
 
 - **Keeps working when GitHub logins expire.** Logins that `gh` renews are read again every 10 minutes and after a

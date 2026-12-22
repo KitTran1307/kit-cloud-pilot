@@ -7,10 +7,11 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { addTrack, claimSiblings, cmdDaemon, doctor, ghSlug, hubPublicKey, notifyUnread, peekQueue, pollOnce, DEAF_MS, ERROR_ALONE_MS, PARK_REPO_AFTER_MS, POLL_MS, SLOW_POLL_MS, TOAST_EVERY_MS } from '../hub/hub.mjs';
-import { ASIDE_MS, setAsideAccounts } from '../hub/lib/accounts.mjs';
+import { ASIDE_MS, asideMessage, setAsideAccounts } from '../hub/lib/accounts.mjs';
 import { ABANDON_MS } from '../hub/lib/events.mjs';
 import { paths, readJson, writeJson } from '../hub/lib/store.mjs';
 import { checkTerminal } from '../start/runner.mjs';
+import { writeState } from '../hub/hub.mjs';
 import { tmpDir, publicPem, MIN, HOUR, T0, iso } from './helpers.mjs';
 
 const REPO = 'acme/w';
@@ -22,13 +23,16 @@ const pull = (over = {}) => ({
   merged_at: null, created_at: iso(T0 + MIN), updated_at: iso(T0 + MIN), closed_at: null, head: { ref: 'claude/x', sha: SHA, repo: { full_name: REPO } }, base: { ref: 'main' }, ...over,
 });
 // GitHub as the hub reads it: the PR list, the branches that exist, nothing else.
-const github = ({ pulls = [], branches = {}, fail = null } = {}) => ({
+// A branch is the time of its last commit, or { at, sha }. `compare` answers "base...head" with GitHub's status.
+const github = ({ pulls = [], branches = {}, fail = null, compare = () => 'diverged' } = {}) => ({
   get(p) {
     if (fail) throw new Error(`gh api ${p} failed: ${fail}`);
     if (/\/pulls\?/.test(p)) return p.includes('&head=') ? pulls.filter((x) => p.endsWith(encodeURIComponent(`acme:${x.head.ref}`))) : pulls;
     if (/\/pulls\/\d+$/.test(p)) return { mergeable_state: 'blocked' };
     const b = /\/branches\/(.+)$/.exec(p);
-    if (b) { const at = branches[decodeURIComponent(b[1])]; return at ? { commit: { sha: SHA, commit: { committer: { date: iso(at) } } } } : null; }
+    if (b) { const at = branches[decodeURIComponent(b[1])]; return at ? { commit: { sha: at.sha ?? SHA, commit: { committer: { date: iso(at.at ?? at) } } } } : null; }
+    const c = /\/compare\/(\w+)\.\.\.(\w+)\?/.exec(p);
+    if (c) return { status: compare(c[1], c[2]) };
     return p.includes('matching-refs') ? Object.keys(branches).map((x) => ({ ref: `refs/heads/${x}`, object: { sha: SHA } })) : [];
   },
 });
@@ -247,6 +251,65 @@ test('a silent session sets its account aside for 4 hours, and not when the acco
   assert.deepEqual(setAsideAccounts(q.p, T0 + 21 * MIN), {});
 });
 
+test('a silent session names no cause: the note says what the other sessions of the account show', () => {
+  const noteWith = (others) => {
+    const w = world();
+    for (const [i] of others.entries()) w.track({ branch: `claude/o${i}`, repo: 'acme/z', url: '' }, T0 - 2 * HOUR);
+    writeJson(w.p.tracked, w.tracks().map((t, i) => ({ ...t, ...others[i] })));
+    w.track();
+    w.poll(T0 + 21 * MIN, { branches: Object.fromEntries(others.flatMap((o, i) => (o.active === false || o.gone ? [] : [[`claude/o${i}`, o.view.pushedMs]]))) });
+    const e = readJson(`${w.p.queues}/mine.json`, []).find((x) => x.kind === 'no-push');
+    assert.match(e.note, /cause is unknown/);
+    assert.doesNotMatch(e.note, /most often|probably|lapsed/i);
+    assert.equal(Boolean(setAsideAccounts(w.p, T0 + 22 * MIN).a1), e.account_set_aside);
+    return e;
+  };
+  const pushed = (ms, over = {}) => ({ memo: { sawBranch: true }, view: { pushedMs: ms }, ...over });
+  const quiet = noteWith([pushed(T0 - 3 * MIN), pushed(T0 - 4 * MIN)]);
+  assert.match(quiet.note, /last commit or new PR of another session of account a1 was 24 min ago, and nothing since this one started, although 2 more are tracked as running: a usage limit/);
+  assert.equal(quiet.account_set_aside, false);
+  assert.match(noteWith([pushed(T0 + 10 * MIN)]).note, /11 min ago, after this one started: look at this session and its repository first/);
+  assert.match(noteWith([pushed(T0 - 5 * HOUR, { active: false, endedMs: T0 })]).note, /5 h ago: its GitHub connection worked then/);
+  assert.match(noteWith([pushed(T0 - 5 * HOUR, { gone: true })]).note, /5 h ago: its GitHub connection worked then/);
+  for (const others of [[], [pushed(T0 - 30 * HOUR)], [pushed(T0 - MIN, { discoveredBy: 'x' })]]) {
+    const e = noteWith(others);
+    assert.equal(e.account_set_aside, true);
+    assert.match(e.note, /No other session of account a1 pushed in the last 24 hours.*connect-github.*is set aside/);
+  }
+});
+
+test('a comment or a merge by the local side is no sign that a cloud account can push', () => {
+  const run = (lastCommitMs, { merged = false, setAsideMs = 0 } = {}) => {
+    const w = world();
+    w.track({ branch: 'claude/other', url: '' }, T0 - 40 * HOUR);
+    w.track();
+    if (setAsideMs) writeJson(w.p.accounts, { a1: { sinceMs: setAsideMs, reason: 'no-push' } });
+    const touched = iso(T0 + 6 * MIN);
+    const other = pull({
+      body: '', created_at: iso(lastCommitMs), updated_at: touched, head: { ref: 'claude/other', sha: SHA, repo: { full_name: REPO } },
+      ...(merged ? { state: 'closed', merged_at: touched, closed_at: touched } : {}),
+    });
+    w.poll(T0 + 3 * MIN, { pulls: [pull({ ...other, updated_at: iso(lastCommitMs), state: 'open', merged_at: null, closed_at: null })], branches: { 'claude/other': lastCommitMs } });
+    w.poll(T0 + 21 * MIN, { pulls: [other], branches: merged ? {} : { 'claude/other': lastCommitMs } });
+    return { note: readJson(`${w.p.queues}/mine.json`, []).find((e) => e.kind === 'no-push').note, aside: Boolean(setAsideAccounts(w.p, T0 + 22 * MIN).a1) };
+  };
+  for (const merged of [false, true]) {
+    const recent = run(T0 - 30 * MIN, { merged });
+    assert.match(recent.note, merged ? /was 51 min ago: its GitHub connection worked then/ : /was 51 min ago, and nothing since this one started/);
+    assert.doesNotMatch(recent.note, /after this one started/);
+    assert.equal(recent.aside, false);
+    assert.match(run(T0 - 30 * HOUR, { merged }).note, /No other session of account a1 pushed in the last 24 hours/);
+    assert.equal(run(T0 - 30 * HOUR, { merged, setAsideMs: T0 + 5 * MIN }).aside, true, 'nor does it bring an account back');
+  }
+  assert.equal(run(T0 + 10 * MIN, { setAsideMs: T0 + 5 * MIN }).aside, false, 'a commit does');
+});
+
+test('the refusal of an account set aside says the cause is unknown and what to check first', () => {
+  const text = asideMessage('a1', { sinceMs: T0, repo: REPO, url: LINK });
+  assert.match(text, /cause is unknown\. Look at that session's page first \(a usage limit.*connect-github.*account --ok a1/);
+  assert.doesNotMatch(text, /probably|lapsed/);
+});
+
 test('the hub checks answers with the key keygen made; a set but unreadable key file is not replaced by it', () => {
   const dir = tmpDir();
   const env = { CLOUD_PILOT_KEY_DIR: dir };
@@ -297,6 +360,43 @@ test('the terminal check installs nothing and says what to install', () => {
   assert.ok(!calls.some((c) => /venv|pip/.test(c)));
 });
 
+test('a branch the watch found is no session while another tracked branch or the base holds all its commits', () => {
+  const [OLD, NEW, MOVED] = ['b', 'c', 'd'].map((x) => x.repeat(40));
+  const shown = (w) => { writeState(w.p, {}, T0); return readJson(w.p.state, {}).rows.filter((r) => r.active).map((r) => r.branch).sort(); };
+  const asked = [];
+  const compare = (base, head) => { asked.push(`${base}...${head}`); return base === NEW && head === OLD ? 'behind' : 'ahead'; };
+  const w = world();
+  w.track();
+  w.track({ branch: 'claude/x-2', url: '', discoveredBy: 'w1' });
+  const at = (sha) => ({ branches: { 'claude/x': { at: T0, sha: NEW }, 'claude/x-2': { at: T0, sha } }, compare });
+  w.poll(T0 + 2 * MIN, at(OLD));
+  assert.deepEqual(shown(w), ['claude/x']);
+  w.poll(T0 + 61 * MIN, at(OLD));
+  assert.deepEqual(w.kinds(), ['stalled'], 'only of the real session');
+  assert.deepEqual(asked, [`HEAD...${OLD}`, `${NEW}...${OLD}`], 'not asked again while the branch stands still');
+  w.poll(T0 + 62 * MIN, { ...at(OLD), pulls: [pull({ state: 'closed', merged_at: iso(T0 + 61 * MIN), closed_at: iso(T0 + 61 * MIN), head: { ref: 'claude/x', sha: NEW, repo: { full_name: REPO } } })] });
+  assert.deepEqual(shown(w), [], 'nor when the branch that held it is merged');
+  w.poll(T0 + 63 * MIN, at(MOVED));
+  assert.deepEqual(shown(w), ['claude/x-2'], 'a commit of its own makes it a session');
+
+  const base = (over, how) => { const b = world(); b.track({ url: '', discoveredBy: 'w1', ...over }); b.poll(T0 + 40 * MIN, { branches: { 'claude/x': T0 }, compare: how }); return shown(b); };
+  assert.deepEqual(base({}, () => 'identical'), []);
+  assert.deepEqual(base({ discoveredBy: undefined }, () => 'identical'), ['claude/x'], 'a session started here is always shown');
+  assert.deepEqual(base({}, () => { throw new Error('gh: Server Error (HTTP 502)'); }), ['claude/x'], 'no answer hides nothing and fails no poll');
+
+  const gone = world();
+  gone.track({ url: '', discoveredBy: 'w1' });
+  gone.poll(T0 + 2 * MIN, { branches: { 'claude/x': T0 }, compare: () => 'behind' });
+  gone.poll(T0 + 4 * MIN, {});
+  writeState(gone.p, {}, T0 + 4 * MIN);
+  assert.deepEqual([gone.kinds(), readJson(gone.p.state, {}).rows], [[], []], 'its deletion is no news either');
+
+  const twins = world();
+  for (const branch of ['claude/x', 'claude/y']) twins.track({ branch, url: '', discoveredBy: 'w1' });
+  twins.poll(T0 + 2 * MIN, { branches: { 'claude/x': T0, 'claude/y': T0 } });
+  assert.deepEqual(shown(twins), ['claude/x'], 'one of two equal branches');
+});
+
 // ---- the commands, as they are run ----
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -326,6 +426,17 @@ test('status follows track and untrack at once and keeps what the hub wrote; a w
     assert.deepEqual([r.code, r.ok, typeof r.reason], [1, false, 'string']);
   }
   assert.match(c.json('track', '--repo', REPO).warning, /--branch/);
+});
+
+test('status lists first what waits for someone, and says how long a session is silent', () => {
+  const c = cli();
+  const row = (branch, over) => ({ id: branch, kind: 'branch', repo: REPO, branch, account: 'a1', active: true, state: 'pr', ...over });
+  const show = (...rows) => { writeJson(path.join(c.dir, 'state.json'), { updatedMs: Date.now(), rows }); return c.run('status').stdout.trim().split('\n').slice(1); };
+  const ready = row('claude/ready', { detail: 'PR #1 · ready to merge' });
+  const lines = show(ready, row('claude/draft', { state: 'silent', draft: true, detail: 'PR #2 · silent 2 h 20 min · draft' }), row('claude/red', { ci: 'failure', detail: 'PR #3 · CI failed' }));
+  assert.deepEqual(lines.map((l) => /claude\/\w+/.exec(l)?.[0] ?? l), ['Needs attention:', 'claude/draft', 'claude/red', 'Others:', 'claude/ready']);
+  assert.match(lines[1], /silent 2 h 20 min/);
+  assert.equal(show(ready).length, 1);
 });
 
 test('a number that is none is refused with one JSON line, also by hub-wait.sh', { timeout: 60_000 }, () => {

@@ -1,9 +1,9 @@
-// GitHub reads: failed gh runs, one retry on a 5xx, compare bodies in the ETag cache; and when "stalled" is told.
+// GitHub reads: failed gh runs, one retry on a 5xx, compare bodies in the ETag cache; when "stalled" is told, and what a row says of a silent session.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { makeApi } from '../hub/lib/gh.mjs';
-import { trackEvents, QUIET_MS } from '../hub/lib/events.mjs';
+import { trackEvents, span, QUIET_MS, SILENT_MS } from '../hub/lib/events.mjs';
 import { tmpDir } from './helpers.mjs';
 
 const file = () => path.join(tmpDir(), 'etags.json');
@@ -76,4 +76,27 @@ test('no stalled after no-push, or after ready-to-merge for this head', () => {
 
 test('no stalled while a question waits', () => {
   assert.ok(!kinds(track(), pr({ asks: [{ id: 'q', commentId: 1, sha: 's', author: 'x', createdMs: T0, text: 'q?' }] })).includes('stalled'));
+});
+
+test('a session silent for 30 min says so, with a draft PR too; one that is ready, asked something or runs its checks does not', () => {
+  const view = (p, idle, memo = {}) => { const v = trackEvents(track(memo), null, snap(p), T0 + idle).view; return [v.state, v.detail]; };
+  const long = 140 * 60_000;
+  const draft = pr({ draft: true, ci: 'success' });
+  assert.deepEqual(view(draft, long), ['silent', 'PR #5 · silent 2 h 20 min · draft · CI passed']);
+  assert.deepEqual(view(draft, SILENT_MS - 60_000), ['pr', 'PR #5 · draft · CI passed']);
+  assert.equal(trackEvents(track(), null, snap(draft), T0 + SILENT_MS - 60_000).view.quiet, false, 'a draft is at work until then');
+  assert.deepEqual(view(pr({ ci: 'success' }), long), ['silent', 'PR #5 · silent 2 h 20 min · CI passed']);
+  assert.deepEqual(view(pr({ ci: 'failure', draft: true }), long), ['pr', 'PR #5 · CI failed · silent 2 h 20 min · draft']);
+  assert.deepEqual(view(pr(), 45 * 60_000), ['pr', 'PR #5 · CI running']);
+  assert.deepEqual(view(pr(), long), ['silent', 'PR #5 · silent 2 h 20 min · CI running']);
+  assert.deepEqual(view(null, long), ['silent', 'silent 2 h 20 min']);
+  const done = pr({ ci: 'success', mergeState: 'clean' });
+  assert.deepEqual(view(done, long), ['pr', 'PR #5 · CI passed'], 'mergeable since this look: told as ready within 10 min');
+  const memo = { ready: HEAD, mergeableSince: { head: HEAD, ms: T0 } };
+  for (const mergeState of ['clean', 'unknown', '']) assert.deepEqual(view({ ...done, mergeState }, long, memo), ['pr', 'PR #5 · ready to merge'], mergeState);
+  assert.equal(view(pr({ asks: [{ id: 'q', commentId: 1, sha: 's', author: 'x', createdMs: T0, text: 'q?' }] }), long)[0], 'question');
+});
+
+test('a time span in words', () => {
+  assert.deepEqual([31, 60, 140, 1440, 4567].map((m) => span(m * 60_000)), ['31 min', '1 h', '2 h 20 min', '1 d', '3 d 4 h']);
 });

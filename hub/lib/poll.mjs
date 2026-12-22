@@ -115,6 +115,36 @@ export function currentPr(pr, track, tipSha) {
   return (track.createdMs ?? 0) - toMs(pr.closedAt) <= LATE_CLOSE_MS ? pr : null;
 }
 
+// A branch the watch found by itself is no session of its own while every commit of it is already in the default branch
+// or in another tracked branch (a superseded copy, or one just created): { [track id]: tip sha }. What was contained
+// stays so until the branch moves, also after the other branch is merged and deleted. Of two equal branches the one
+// tracked first is the session. `known` holds the answers per pair of commits. An answer GitHub does not give now
+// leaves the branch listed, never the poll failed.
+const CONTAINED_CALLS = 10; // branches compared with each other per look; the rest wait for the next one
+function containedBranches(api, repo, branchTracks, branches, current, prev, known) {
+  const out = {};
+  let calls = 0;
+  const within = (base, sha, status) => {
+    const key = `${base}...${sha}`;
+    let is = prev?.compared?.[key];
+    if (is === undefined && (base === 'HEAD' || calls < CONTAINED_CALLS)) {
+      if (base !== 'HEAD') calls += 1;
+      try { is = api.get(`repos/${repo}/compare/${base}...${sha}?per_page=1`)?.status; } catch { /* asked again at the next look */ }
+    }
+    if (is && base !== 'HEAD') known[key] = is; // HEAD, the default branch, moves
+    return status.includes(is);
+  };
+  const live = branchTracks.filter((t) => branches[t.branch].sha);
+  const found = (t) => t.discoveredBy && !t.claimed && !current[t.id];
+  for (const [i, t] of live.entries()) {
+    const { sha } = branches[t.branch];
+    if (!found(t)) continue;
+    if (prev?.contained?.[t.id] === sha || within('HEAD', sha, ['behind', 'identical'])
+      || live.some((o, j) => o.branch !== t.branch && (branches[o.branch].sha === sha ? !found(o) || j < i : within(branches[o.branch].sha, sha, ['behind'])))) out[t.id] = sha;
+  }
+  return out;
+}
+
 function prFact(p) {
   return {
     number: p.number, state: p.state, merged: Boolean(p.merged_at), mergedSha: p.merge_commit_sha ?? null,
@@ -219,6 +249,8 @@ export function snapshot(api, repo, tracks, { nowMs = Date.now(), publicKey = nu
     current[t.id] = Boolean(currentPr(prs[t.branch], t, tip));
     if (prs[t.branch]) delete prs[t.branch].outOfWindow;
   }
+  const compared = {};
+  const contained = containedBranches(api, repo, branchTracks, branches, current, prev, compared);
   for (const [ref, pr] of Object.entries(prs)) {
     if (!pr.outOfWindow) landedCheck(api, repo, pr, prev?.prs?.[ref], nowMs);
     if (pr.state !== 'open' || pr.outOfWindow) continue;
@@ -280,5 +312,5 @@ export function snapshot(api, repo, tracks, { nowMs = Date.now(), publicKey = nu
       .map((r) => ({ branch: String(r?.ref ?? '').replace(/^refs\/heads\//, ''), sha: String(r?.object?.sha ?? '') }))
       .filter((r) => r.branch.startsWith('claude/'));
   }
-  return { at: nowMs, prs, branches, current, release: rel, byNameAt, ...(refs ? { refs } : {}) };
+  return { at: nowMs, prs, branches, current, contained, compared, release: rel, byNameAt, ...(refs ? { refs } : {}) };
 }

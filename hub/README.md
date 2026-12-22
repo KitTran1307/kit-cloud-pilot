@@ -40,7 +40,7 @@ sets in its tool shells. `track`, `watch` and `wait` start the hub when it is no
   fields `pr`, `pr_url`, `head`, `merge_state`), `ci-fixed` (once, when CI passes after a reported failure), `ready-to-merge` (urgent, once per head: the open PR is not a
   draft, GitHub's merge state is `clean` or `has_hooks`, CI passed or has none, no question waits, and for 10 min it has been
   mergeable on this head and nothing touched it: the cloud session, which merges its own PR when it finishes, ended without merging it; fields `pr`, `pr_url`, `head`,
-  `merge_state`, `ci`, `quiet_min`, `note`, `untrusted_status` (the PR body's first line, when there is one); a status line that starts with `DONE:` / `XONG:` (a separator after the word), written for the current head, needs no 10 min wait; the row's `ready` turns true; an open PR's row carries `draft`, and `quiet` when it is untouched 10 min but not ready), `question`, `question_unanswerable`
+  `merge_state`, `ci`, `quiet_min`, `note`, `untrusted_status` (the PR body's first line, when there is one); a status line that starts with `DONE:` / `XONG:` (a separator after the word), written for the current head, needs no 10 min wait; the row's `ready` turns true; an open PR's row carries `draft`, and `quiet` when it is untouched 10 min (a draft: 30 min) but not ready), `question`, `question_unanswerable`
   (an ask edited after it was reported), `status-line` (urgent, once per wording: the open PR's first body line now reads `KẸT` / `BLOCKED` / `WAITING FOR YOU` / `CHỜ BẠN`, e.g. the session's own merge was refused; `untrusted_text`), `question_stale` (see below), `question_waiting` (urgent: a question still has no
   answer 20 min after the hub first saw it, then every hour, at most 8 times; fields `pr`, `pr_url`, `waiting_min`,
   `reminder`; the person also gets a desktop notification each time), `no-push` (urgent, once: a track registered
@@ -74,8 +74,13 @@ sets in its tool shells. `track`, `watch` and `wait` start the hub when it is no
   `claude/<slug>` never appears (within 4 h; the newest such branch no other track owns): no false `stalled`, and the
   track's own settings (branch deletion included) apply to it. In a shared repository a teammate's branch with the same
   prefix could be picked; give each task a distinct slug, or pass the exact branch with `track --branch` when you know it.
+- A session that shows no sign for 30 min (no push, no change of its PR; 1 h while its CI runs) has the row state `silent`
+  and says so, `PR #50 · silent 2 h 20 min · draft`, with a PR too, unless the PR is ready to merge or a question waits.
+  With a failed CI the state stays `pr` and the detail says both. `cloud-pilot status` lists these rows, questions and failed CI first, under `Needs attention`.
 - Watched repos: each `claude/*` branch that appears becomes a tracked session (the first look takes only branches with
-  an open PR). Watching reports nothing by itself, and is kept per account.
+  an open PR). One without a PR whose commits are all in the default branch or in another tracked branch (a superseded
+  copy, or a branch just created) is no session of its own: no row and no events until it has a commit of its own.
+  Watching reports nothing by itself, and is kept per account.
 - On whole-repo tracks a comment's text is passed on, and can be urgent, only when the PR author (or `--ask-authors`)
   wrote it.
 - Only PRs whose head branch is in the tracked repository count (`head.repo.full_name` equals the repo, any letter
@@ -131,15 +136,17 @@ sets in its tool shells. `track`, `watch` and `wait` start the hub when it is no
 
 ## Accounts set aside
 
-A started session that pushes nothing (`no-push`) most often means its account's GitHub connection on claude.ai
-lapsed: the session can work but can neither clone again nor push. The hub then sets that account aside
-(`accounts.json`) and `cloud-pilot start` refuses it with `{"ok":false,"set_aside":{...}}`, so no further session is
+A started session that pushes nothing (`no-push`) has no known cause: a usage limit, a prompt waiting on its page, an
+error, a slow first push, a missing Claude GitHub App or a lapsed GitHub connection all look the same from GitHub. The
+event's `note` says what the account's other sessions show, by their commits and new PRs (a comment or a merge does not
+count: the local side makes those too): work since then (look at this session first), quiet too (a usage limit looks like
+that), or none in 24 hours. Only in that last case may the account not reach GitHub at all,
+and the hub sets it aside (`accounts.json`) and `cloud-pilot start` refuses it with `{"ok":false,"set_aside":{...}}`, so no further session is
 sent where it cannot push. The `no-push` event carries `account`, `account_set_aside: true` and `brief_file` (the
 private copy of the brief `start` keeps), so the local session can take the work over. The account comes back by
-itself after 4 hours, or when a session of it pushes after all (a slow first push was not a lapsed connection), or when
-the person reconnects GitHub (https://claude.ai/connect-github, or `/web-setup` in that account) and runs
-`cloud-pilot account --ok <account>`. When another session of the account pushed in the last 24 hours its connection
-works: then only the event is sent and nothing is set aside. `cloud-pilot account` lists the accounts set aside; the kit-cloud band names
+itself after 4 hours, or when a session of it pushes after all (a slow first push), or when
+the person has fixed the cause (a lapsed connection: https://claude.ai/connect-github, or `/web-setup` in that account) and
+runs `cloud-pilot account --ok <account>`. `cloud-pilot account` lists the accounts set aside; the kit-cloud band names
 this session's account when it is one of them.
 
 ## Settings (environment variables)

@@ -18,9 +18,36 @@ you ──► local Claude (CLI) ──cloud-pilot start──► cloud session 
 ```
 
 Want to *see* the sessions above the prompt? Add the optional band,
-**[kit-cloud](https://github.com/KitTran1307/kit-claude-mods/tree/main/plugins/kit-cloud)**:
+**[kit-cloud](https://github.com/KitTran1307/kit-claude-mods/tree/main/plugins/kit-cloud)**. It also adds `/cloud` (copied from
+a real session on demo data):
 
-![kit-cloud's band above the prompt, showing cloud sessions tracked by cloud-pilot](https://raw.githubusercontent.com/KitTran1307/kit-claude-mods/main/docs/images/terminal-bands.png)
+```
+> /cloud
+
+Cloud sessions, last 24 hours (this session): 6
+
+⎿  Needs you · 1
+   └ ◌ Checkout in two steps                    PR #47 · silent 2 h 20 min  3h25
+       https://claude.ai/code/session_01DemoCheckout · c07a81be55
+   Asking, local Claude answers · 1
+   └ ? Search by category                       PR #48 · asking              51m
+       https://claude.ai/code/session_01DemoSearch · 9b3e6d2f10
+   Ready, local Claude merges · 1
+   └ ◐ Faster product images                    PR #46 · ready to merge     1h58
+       https://claude.ai/code/session_01DemoImages · 2f64ab9d03
+   Working · 1
+   └ ● Import products from CSV                 pushed 3 min ago             34m
+       https://claude.ai/code/session_01DemoImport · 5d1f0c7a42
+   In review · 1
+   └ ◐ Order e-mails in two languages           PR #45 · draft · CI runni…   22m
+       https://claude.ai/code/session_01DemoMails · e8812c5b97
+   Finished · 1
+   └ ✓ Fix the login redirect                   merged #44                  5h00
+       https://claude.ai/code/session_01DemoLogin · 70cd39f1aa
+
+? asking · ◌ silent 30m+ · ✕ CI failed · ● working · ◐ PR open · ✓ merged
+/cloud all: every account and repo. /cloud help: all commands.
+```
 
 ## Requirements
 
@@ -65,7 +92,7 @@ cloud-pilot wait                                         # in the background: re
 | `track --repo o/n [--branch] [--url] [--title]` | Track a session started elsewhere (web, desktop app) |
 | `watch --repo o/n` / `unwatch` | Track every new `claude/*` branch of a repo by itself |
 | `wait [--max-min 240]` | Wait for this session's events; one JSON line |
-| `status [--json]`, `untrack --id`, `stop`, `doctor` | What is tracked; stop tracking; stop the hub; check the machine |
+| `status [--json]`, `untrack --id`, `stop`, `doctor` | What is tracked, first what waits for someone (a question, a failed CI, a session `silent 2 h 20 min`); stop tracking; stop the hub; check the machine |
 | `channel setup <repo> --write`, `channel keygen` | Let a repo's cloud sessions ask you questions ([channel/README.md](channel/README.md)) |
 | `nudge --id <trackId>` or `--repo o/n --pr N` `[--text]` | Send a message to a tracked cloud session now (default: a status check); prints `{sent, session_url, reason}` |
 | `race --brief-file <f> [--n 2..3]`, `race check/abort/status --race <id>`, `race settle --race <id> --winner <n>`, `race --transfer-from <id>` | Run 2 or 3 sessions on one hard task and keep the first verified fix, or hand a stuck task to a fresh session ([start/README.md](start/README.md#racing-and-transfer)) |
