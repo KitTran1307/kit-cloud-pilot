@@ -9,6 +9,8 @@
 //   node hub.mjs doctor                     what this machine has: node, git, gh, its login, claude, a terminal helper (one JSON line)
 //   node hub.mjs wait [--max-min 240] [--settle-sec 60]   run with Bash run_in_background; exits with one JSON line
 //   node hub.mjs status [--all] [--json] | untrack --id <id> | stop | daemon
+//   node hub.mjs hub ensure                  start the hub when it is not running and a track is active; prints nothing
+//   node hub.mjs follow-ups [--json]         what cloud sessions suggested for a next session, with its state
 //
 // The calling session is CLAUDE_CODE_SESSION_ID / CLAUDE_PID / CLAUDE_CONFIG_DIR from the environment (set in every
 // Claude Code tool shell, Desktop included). `wait` starts the hub when it is not running; the hub exits by itself
@@ -22,12 +24,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import { paths, readJson, writeJson, listJson, remove, log, withLock, isAlive } from './lib/store.mjs';
 import { makeApi, makeTokenFor, errorKind, isOffline, GH_AUTH_TIMEOUT_MS } from './lib/gh.mjs';
 import { snapshot, claudeRefs, claudeRefsPath, makeReleases, TRACK_GRACE_MS } from './lib/poll.mjs';
-import { trackEvents, trackTitle, askReminder, isInfoEvent, ASK_KINDS, OPEN_PR_ABANDON_MS } from './lib/events.mjs';
+import { trackEvents, trackTitle, askReminder, followUpEvents, waitsForSomeone, isInfoEvent, ASK_KINDS, OPEN_PR_ABANDON_MS } from './lib/events.mjs';
 import { inheritable, route, watchersOf } from './lib/route.mjs';
-import { sessionOfPid } from './lib/sessions.mjs';
+import { sessionOfPid, sessionRuns } from './lib/sessions.mjs';
 import { toast } from './lib/notify.mjs';
 import { alertEvents } from './lib/alerts.mjs';
-import { startAutofix } from './lib/autofix.mjs';
+import { startAutofix, startStallNudge } from './lib/autofix.mjs';
+import { admitFollowUps, dismissFollowUp, followUpLines, lineageOf, listFollowUps, readFollowUps, recordTracked, stateOf } from './lib/followup.mjs';
+import { leadLine, makeLead } from './lib/lead.mjs';
 import { sessionIdOf } from './lib/send.mjs';
 import { resolveExe, safeCwd } from './lib/exe.mjs';
 import { loadPublicKey } from './lib/asks.mjs';
@@ -60,7 +64,7 @@ const HERE = fileURLToPath(new URL('.', import.meta.url));
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 // Flags that always take the next argument as their value, even one starting with "--" (a title "--- notes").
-const VALUE_FLAGS = new Set(['repo', 'branch', 'url', 'title', 'ask-authors', 'release-tree', 'id', 'max-min', 'settle-sec', 'waiter-pid', 'since', 'timeout']);
+const VALUE_FLAGS = new Set(['parent', 'follow-up', 'repo', 'branch', 'url', 'title', 'ask-authors', 'release-tree', 'id', 'max-min', 'settle-sec', 'waiter-pid', 'since', 'timeout']);
 
 export function parseFlags(argv) {
   const out = {};
@@ -147,6 +151,14 @@ export function caller(env = process.env, cwd = process.cwd()) {
   };
 }
 
+// Who owns a track made now: the calling session, or the closed one it stands in for (lib/lead.mjs sets the variable), so
+// that session finds the new track among its own when it is resumed.
+export function starter(env = process.env, cwd = process.cwd()) {
+  const me = caller(env, cwd);
+  const forSession = env.CLOUD_PILOT_FOR_SESSION ?? '';
+  return /^[\w.-]{1,100}$/.test(forSession) ? { ...me, sessionId: forSession } : me;
+}
+
 // Unique even for two tracks made in the same millisecond.
 const trackId = (repo, branch, ms) => createHash('sha1').update(`${repo}#${branch}#${ms}#${randomUUID()}`).digest('hex').slice(0, 10);
 
@@ -182,6 +194,7 @@ export function addTrack(p, spec, owner, nowMs = Date.now(), env = process.env) 
       // A branch the watch found first, then tracked by hand: this session asked for it, so its events are its own (take,
       // the band). Its branch is still never deleted: whoever pushed it may be someone else.
       if (same.discoveredBy && !spec.discoveredBy) same.claimed = true;
+      if (spec.parentId) Object.assign(same, { parentId: spec.parentId, depth: spec.depth });
       writeJson(p.tracked, list, { backup: true });
       return { ...same, updated: true };
     }
@@ -191,6 +204,7 @@ export function addTrack(p, spec, owner, nowMs = Date.now(), env = process.env) 
       ...(spec.discover ? { discover: true } : {}), ...(spec.discoveredBy ? { discoveredBy: spec.discoveredBy } : {}), ...prefs,
       ...(spec.kind === 'branch' && noPushMsOf(env) ? { noPushMs: noPushMsOf(env) } : {}),
       ...(spec.briefFile ? { briefFile: spec.briefFile } : {}),
+      ...(spec.parentId ? { parentId: spec.parentId } : {}), ...(spec.depth ? { depth: spec.depth } : {}),
       owner, createdMs: nowMs, active: true, memo: {}, view: null,
     };
     list.push(t);
@@ -507,7 +521,8 @@ export function statusLines(state, { hub = null, all = false, nowMs = Date.now()
   const every = state.rows ?? [];
   const rows = all ? every : every.filter((r) => !superseded(r));
   const waits = (r) => r.active && (r.state === 'silent' || r.state === 'question' || r.ci === 'failure');
-  const line = (r) => `${r.active ? '*' : '-'} ${String(r.account).padEnd(7)} ${r.repo.padEnd(34)} ${(r.branch || (r.kind === 'repo' ? '(whole repo)' : '(no branch)')).padEnd(30)} ${r.detail ?? ''}  ${r.url ?? ''}`;
+  const extra = (r) => `${r.depth ? ` · depth ${r.depth}` : ''}${r.followUps ? ` · ${r.followUps} follow-up${r.followUps === 1 ? '' : 's'} open` : ''}`;
+  const line = (r) => `${r.active ? '*' : '-'} ${String(r.account).padEnd(7)} ${r.repo.padEnd(34)} ${(r.branch || (r.kind === 'repo' ? '(whole repo)' : '(no branch)')).padEnd(30)} ${r.detail ?? ''}${extra(r)}  ${r.url ?? ''}`;
   const first = rows.filter(waits);
   const rest = [...rows.filter((r) => r.active && !waits(r)), ...rows.filter((r) => !r.active)];
   if (first.length) lines.push('Needs attention:', ...first.map(line), ...(rest.length ? ['Others:'] : []));
@@ -521,7 +536,8 @@ export function statusLines(state, { hub = null, all = false, nowMs = Date.now()
 function cmdStatus(p, flags) {
   const state = readJson(p.state, { rows: [] }, { cache: true });
   const hub = hubAlive(p);
-  console.log(flags.json ? JSON.stringify({ hub, ...state, ...lookAge(state) }) : statusLines(state, { hub, all: Boolean(flags.all) }).join('\n'));
+  const lead = leadLine(p);
+  console.log(flags.json ? JSON.stringify({ hub, ...state, ...lookAge(state), ...(lead ? { standIn: lead } : {}) }) : [...statusLines(state, { hub, all: Boolean(flags.all) }), ...(lead ? [lead] : [])].join('\n'));
 }
 
 // ---- the daemon -----------------------------------------------------------------------------------------------------
@@ -538,11 +554,14 @@ function liveWaiters(p, aliveFn = isAlive) {
 }
 
 export function writeState(p, extra = {}, nowMs = Date.now(), aliveFn = isAlive) {
+  const open = {}; // open follow-ups by the track that suggested them
+  for (const f of readFollowUps(p)) if (stateOf(f, nowMs) === 'open') open[f.parentId] = (open[f.parentId] ?? 0) + 1;
   const rows = readJson(p.tracked, [])
     .filter((t) => (t.active || nowMs - (t.endedMs ?? t.createdMs) < VIEW_FINISHED_MS) && !(t.view?.contained && !t.claimed))
     .map((t) => ({
       id: t.id, kind: t.kind, repo: t.repo, branch: t.branch, url: t.url, title: trackTitle(t) ?? t.title, active: t.active,
       ...(t.discover ? { discover: true } : {}), ...(t.discoveredBy && !t.claimed ? { discovered: true } : {}),
+      ...(t.depth ? { depth: t.depth, parent: t.parentId } : {}), ...(open[t.id] ? { followUps: open[t.id] } : {}),
       account: t.owner?.account, ownerSessionId: t.owner?.sessionId, repoRoot: t.owner?.repoRoot, createdMs: t.createdMs,
       ...(t.view ?? { state: 'working', detail: 'waiting for the first check', lastActivityMs: t.createdMs }),
     }))
@@ -692,9 +711,14 @@ function settleOwner(p, t, list, waiters, { nowMs, aliveFn, sessionOf }) {
   }
 }
 
-const toastWhat = (e) => (e.kind === 'question_waiting' ? `a question has waited ${e.waiting_min} min for an answer${e.pr ? ` (PR #${e.pr})` : ''}` : e.kind);
+const toastWhat = (e) => (e.kind === 'follow-up' ? `a next session is suggested (${e.slug})` : e.kind === 'question_waiting' ? `a question has waited ${e.waiting_min} min for an answer${e.pr ? ` (PR #${e.pr})` : ''}` : e.kind);
 
 const releases = makeReleases();
+// A session merges first and often finishes its PR body after that, so the PR of a track that just ended is still read this long.
+export const AFTER_END_MS = 30 * 60_000;
+const endedNow = (t, nowMs) => !t.active && t.kind === 'branch' && Boolean(t.branch) && !inheritable(t) && ['done', 'closed'].includes(t.view?.state) && nowMs - (t.endedMs ?? 0) < AFTER_END_MS;
+// Tracks whose stall nudge never arrived: { id: reason }, kept until the next look tells their session.
+const failedNudges = new Map();
 const SLOW_LOOK_MS = 60_000; // hub.log names a repo that took longer
 
 // One round: a look at every repo with active tracks, side by side, so a slow or dead one holds up no other. Injectable:
@@ -702,11 +726,13 @@ const SLOW_LOOK_MS = 60_000; // hub.log names a repo that took longer
 // CI or conflict). For the daemon: `busy` holds the repos an earlier round is still reading (left out of this one),
 // `current()` turns false when this hub must not write any more, `onLook(repo, error)` follows each finished look.
 export async function pollOnce(p, { busy = new Set(), onLook = () => {}, aliveFn = isAlive, sessionOf = sessionOfPid, ...opts } = {}) {
-  const ctx = { nowMs: Date.now(), publicKey: null, notify: toast, env: process.env, alert: alertEvents, autofix: startAutofix, release: releases, current: () => true, ...opts, aliveFn, sessionOf };
-  const active = readJson(p.tracked, []).filter((t) => t.active);
+  const ctx = { nowMs: Date.now(), publicKey: null, notify: toast, env: process.env, alert: alertEvents, autofix: startAutofix, stallNudge: startStallNudge, release: releases, current: () => true, ...opts, aliveFn, sessionOf };
+  const watched = (t) => t.active || endedNow(t, ctx.nowMs);
+  const all = readJson(p.tracked, []).filter(watched);
+  const active = all.filter((t) => t.active);
   const errors = {};
   let broken = 0;
-  await Promise.all([...new Set(active.map((t) => t.repo))].filter((repo) => !busy.has(repo)).map(async (repo) => {
+  await Promise.all([...new Set(all.map((t) => t.repo))].filter((repo) => !busy.has(repo)).map(async (repo) => {
     busy.add(repo);
     const began = Date.now();
     try {
@@ -723,7 +749,7 @@ export async function pollOnce(p, { busy = new Set(), onLook = () => {}, aliveFn
     } finally { busy.delete(repo); }
   }));
   if (ctx.current()) {
-    const live = new Set([...active, ...readJson(p.tracked, []).filter((t) => t.active)].map((t) => t.repo));
+    const live = new Set([...all, ...readJson(p.tracked, []).filter(watched)].map((t) => t.repo));
     const snaps = readJson(p.snapshots, {}, { cache: true });
     const kept = Object.entries(snaps).filter(([repo]) => live.has(repo));
     if (kept.length < Object.keys(snaps).length) writeJson(p.snapshots, Object.fromEntries(kept));
@@ -746,6 +772,7 @@ function oneLook(api) {
 async function lookAt(p, repo, ctx) {
   const { api, publicKey, nowMs, aliveFn, sessionOf, cleanup, env, autofix, release, current } = ctx;
   const mine = () => readJson(p.tracked, []).filter((t) => t.active && t.repo === repo);
+  const also = readJson(p.tracked, []).filter((t) => t.repo === repo && endedNow(t, nowMs)).map((t) => t.branch);
   const before = readJson(p.snapshots, {}, { cache: true })[repo];
   const reads = oneLook(api);
   let tracks = mine();
@@ -755,7 +782,7 @@ async function lookAt(p, repo, ctx) {
     if ((await adoptBranches(p, reads, repo, tracks, nowMs, current)).length) tracks = mine();
   } catch (err) { log(p, `adopt ${repo} failed: ${String(err.message).slice(0, 200)}`); }
   try {
-    now = await snapshot(reads, repo, tracks, { nowMs, publicKey, prev: before, release });
+    now = await snapshot(reads, repo, tracks, { nowMs, publicKey, prev: before, release, also });
   } catch (err) { error = String(err.message).slice(0, 300); }
   if (!current()) return error;
   const waiters = listeners(p, ctx);
@@ -800,7 +827,9 @@ async function lookAt(p, repo, ctx) {
   try { handled = readJson(p.handled, {}) ?? {}; } catch { handled = {}; }
   const merged = []; // branches to delete once this look is on record
   for (const t0 of tracks) {
-    const r = trackEvents(Number.isFinite(handled[t0.id]) ? { ...t0, handledMs: handled[t0.id] } : t0, before, now, nowMs);
+    const nudgeFailed = failedNudges.get(t0.id);
+    failedNudges.delete(t0.id);
+    const r = trackEvents({ ...t0, ...(Number.isFinite(handled[t0.id]) ? { handledMs: handled[t0.id] } : {}), ...(nudgeFailed ? { nudgeFailed } : {}) }, before, now, nowMs);
     let mergedOk = false;
     withLock(p, () => {
       const list = readJson(p.tracked, []);
@@ -836,6 +865,9 @@ async function lookAt(p, repo, ctx) {
       const remind = r.active ? askReminder(t, nowMs) : null;
       if (remind) r.events.push(remind);
       if (!r.active) { t.active = false; t.endedMs = nowMs; }
+      r.events = nudgeFirst(p, t, r.events, now.prs?.[t.branch], list, ctx);
+      const next = admitFollowUps(p, t, r.events.filter((e) => e.kind === 'follow-up'), nowMs);
+      r.events = [...r.events.filter((e) => e.kind !== 'follow-up'), ...next.events];
       if (r.events.length) {
         // A failed CI or a merge conflict of a branch track goes back to the session that made the PR (at most twice
         // per commit). Started in the background; the event says whether a notice was dispatched.
@@ -852,7 +884,7 @@ async function lookAt(p, repo, ctx) {
             if (e.autofix?.sent === true && head) t.memo = { ...t.memo, autofixWatch: { ...(t.memo?.autofixWatch ?? {}), [e.kind]: { head, ms: nowMs } } };
           }
         }
-        try { deliver(p, t, r.events, waiters, ctx); } catch (err) { log(p, `deliver ${t.id} failed: ${err.message}`); }
+        try { deliver(p, t, r.events, waiters, ctx); next.commit(); } catch (err) { log(p, `deliver ${t.id} failed: ${err.message}`); }
       }
       else if (t.active) settleOwner(p, t, list, waiters, ctx);
       if (t.kind === 'repo' && t.orphanedSinceMs && nowMs - t.orphanedSinceMs >= PARK_REPO_AFTER_MS) {
@@ -865,10 +897,46 @@ async function lookAt(p, repo, ctx) {
     });
     if ((cleanup ?? t0.deleteMerged === true) && mergedOk && t0.kind === 'branch' && t0.branch) merged.push([t0.branch, r.events.find((e) => e.kind === 'merged')]);
   }
+  if (also.length) lateFollowUps(p, repo, now, waiters, ctx);
   discover(p, repo, tracks, before, now, nowMs);
   writeJson(p.snapshots, { ...readJson(p.snapshots, {}, { cache: true }), [repo]: now }); // per repo: a crash later does not replay this repo's events
   for (const [branch, event] of merged) await cleanupBranch(p, api, repo, branch, event);
   return null;
+}
+
+// Call inside withLock. A session this side started that went silent is told to go on once, before its local session hears
+// of it; the event comes NUDGE_GRACE_MS later when the silence lasts (events.mjs), or now when nothing could be sent or the
+// session's own status line already says that it waits.
+function nudgeFirst(p, t, events, pr, list, { stallNudge, env, nowMs }) {
+  const e = events.find((x) => x.kind === 'stalled');
+  if (!e || e.nudge || inheritable(t) || waitsForSomeone(pr?.flag)) return events;
+  let res;
+  try {
+    res = stallNudge(t, { env, tracked: list, log: (line) => log(p, line), onFail: (reason) => failedNudges.set(t.id, reason) });
+  } catch (err) { res = { sent: false, reason: String(err?.message ?? err).slice(0, 200) }; }
+  if (!res?.sent) { e.nudge = { sent: false, reason: res?.reason ?? 'unknown' }; return events; }
+  t.memo.stallNudge = { last: t.memo.stalledAt, ms: nowMs };
+  return events.filter((x) => x !== e);
+}
+
+// Follow-ups a PR body names after its track ended (merged, or closed as done).
+function lateFollowUps(p, repo, now, waiters, ctx) {
+  withLock(p, () => {
+    const list = readJson(p.tracked, []);
+    let changed = false;
+    for (const t of list.filter((x) => x.repo === repo && endedNow(x, ctx.nowMs))) {
+      const pr = now.prs?.[t.branch];
+      if (!pr || pr.number !== t.memo?.pr) continue;
+      const was = t.memo.blocked;
+      const found = followUpEvents(t, pr, t.memo, ctx.nowMs);
+      if (t.memo.blocked !== was) changed = true;
+      if (!found.length) continue;
+      const next = admitFollowUps(p, t, found, ctx.nowMs);
+      if (next.events.length) { deliver(p, t, next.events, waiters, ctx); next.commit(); }
+      changed = true;
+    }
+    if (changed) writeJson(p.tracked, list, { backup: true });
+  });
 }
 
 // A cloud session is told its branch (claude/<slug>) but usually pushes claude/<slug>-<random> (claude/fix-login-a1-968lrs
@@ -939,6 +1007,7 @@ export function adoptSessionBranch(p, repo, now, nowMs = Date.now()) {
       if (!found) continue;
       const twin = list.find((x) => x !== me && x.active && x.kind === 'branch' && x.repo.toLowerCase() === lower && x.branch === found);
       const [stays, ends] = twin && (!twin.discoveredBy || twin.claimed) ? [twin, me] : [me, twin];
+      if (ends?.depth && !stays.depth) Object.assign(stays, { parentId: ends.parentId, depth: ends.depth });
       if (stays === me) me.branch = found;
       if (ends) { ends.active = false; ends.endedMs = nowMs; ends.view = { ...(ends.view ?? {}), state: 'adopted', detail: `followed by track ${stays.id}` }; }
       done.push(me.id);
@@ -997,7 +1066,7 @@ export function siblingParent(list, repo, sessionId, nowMs = Date.now()) {
 const siblingSpec = (parent, repo, branch) => ({
   kind: 'branch', repo, branch, url: parent.url,
   title: `${String(parent.title || parent.branch || '').slice(0, 150)} (${branch})`,
-  notify: parent.notify, deleteMerged: parent.deleteMerged === true,
+  notify: parent.notify, deleteMerged: parent.deleteMerged === true, parentId: parent.parentId, depth: parent.depth,
 });
 
 // A branch the watch found before its PR showed whose cloud session it is: once the PR links a tracked session, the
@@ -1013,7 +1082,7 @@ export function claimSiblings(p, repo, now, nowMs = Date.now()) {
       if (!parent) continue;
       const from = t.owner?.sessionId;
       const spec = siblingSpec(parent, repo, t.branch);
-      Object.assign(t, { owner: { ...parent.owner }, url: spec.url, title: spec.title, localTitle: true, claimed: true, notify: spec.notify });
+      Object.assign(t, { owner: { ...parent.owner }, url: spec.url, title: spec.title, localTitle: true, claimed: true, notify: spec.notify, ...(spec.depth ? { parentId: spec.parentId, depth: spec.depth } : {}) });
       const n = moveTrackEvents(p, t.id, from, parent.owner.sessionId);
       log(p, `track ${t.id} (${t.branch}) belongs to the cloud session of track ${parent.id}: now ${parent.owner.sessionId}'s${n ? `, ${n} queued event(s) moved` : ''}`);
       moved.push(t.id);
@@ -1099,8 +1168,8 @@ export function hubPublicKey(env = process.env) {
 
 // The loop goes on while a round reads GitHub (heartbeat, stop, a new track, unread events), so nothing here waits for one.
 // Rounds start `nextInterval` apart; a repo still being read when the next one starts is left out of that one.
-// tickMs, now, poll: for tests.
-export async function cmdDaemon(p, { tickMs = TICK_MS, now = Date.now, poll = pollOnce } = {}) {
+// tickMs, now, poll, lead: for tests.
+export async function cmdDaemon(p, { tickMs = TICK_MS, now = Date.now, poll = pollOnce, lead = makeLead(p, { now, notify: toast, gone: (t) => ownerGone(p, t) }) } = {}) {
   if (hubAlive(p)) return;
   const startedMs = now();
   heartbeat(p, startedMs, startedMs);
@@ -1155,6 +1224,7 @@ export async function cmdDaemon(p, { tickMs = TICK_MS, now = Date.now, poll = po
   let seen = new Set(); // tracks a round has looked at, failed or not: only one that is not here gets an early look
   let lastBeat = startedMs;
   let lastUnread = 0;
+  let leadWork = 0; // events a stand-in may still take (lib/lead.mjs), 0 when it is off
   try {
     for (;;) {
       try {
@@ -1166,14 +1236,18 @@ export async function cmdDaemon(p, { tickMs = TICK_MS, now = Date.now, poll = po
         }
         const nowMs = now();
         if (nowMs - lastBeat >= HEARTBEAT_MS) { heartbeat(p, startedMs, nowMs); lastBeat = nowMs; }
-        const active = readJson(p.tracked, []).filter((t) => t.active);
+        const active = readJson(p.tracked, []).filter((t) => t.active || endedNow(t, nowMs));
         const waiting = liveWaiters(p).length;
-        if (!active.length && !waiting) {
+        if (!active.length && !waiting && !leadWork) {
           idleSince ??= nowMs;
           // Not while an unread event still waits for its desktop notification: nobody else would show it.
           if (nowMs - idleSince >= IDLE_MS && !notifyUnread(p, { nowMs })) { log(p, 'idle: exiting'); return; }
         } else idleSince = null;
-        if (nowMs - lastUnread >= HEARTBEAT_MS) { lastUnread = nowMs; notifyUnread(p, { nowMs }); }
+        if (nowMs - lastUnread >= HEARTBEAT_MS) {
+          lastUnread = nowMs;
+          notifyUnread(p, { nowMs });
+          lead.tick(nowMs).then((n) => { leadWork = n; }, () => {});
+        }
         const free = active.filter((t) => !busy.has(t.repo));
         if (free.some((t) => !seen.has(t.id))) nextPoll = Math.min(nextPoll, nowMs + 3000); // a new track: look soon
         if (free.length && nowMs >= nextPoll) {
@@ -1193,21 +1267,36 @@ export async function cmdDaemon(p, { tickMs = TICK_MS, now = Date.now, poll = po
     }
   } finally {
     leaving = true;
+    lead.stop();
     try {
       if (holdsPid()) remove(p.pid);
     } catch { /* leaving anyway */ }
   }
 }
 
+// Whether no local session is left for a track: its owner ended, nobody inherits it, and no process runs that session
+// again under a new pid.
+export function ownerGone(p, t, { aliveFn = isAlive, sessionOf = sessionOfPid, runs = sessionRuns } = {}) {
+  return route(t, listeners(p, { aliveFn, sessionOf }), aliveFn, { sessionOf }).orphaned && !runs(t.owner?.sessionId, t.owner?.configDir, aliveFn);
+}
+
 // ---- entry ----------------------------------------------------------------------------------------------------------
 
 export function main(argv, p = paths()) {
   const [cmd, ...rest] = argv;
+  if (cmd === 'hub') {
+    // For a job at logon: quick, and silent unless called wrongly.
+    if (rest.length !== 1 || rest[0] !== 'ensure') throw new Error('usage: cloud-pilot hub ensure');
+    if (readJson(p.tracked, []).some((t) => t.active)) ensureHub(p);
+    return;
+  }
   const flags = parseFlags(rest);
   const authors = typeof flags['ask-authors'] === 'string' ? flags['ask-authors'].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean) : null;
   switch (cmd) {
     case 'track': {
-      const t = addTrack(p, { kind: 'branch', repo: str(flags.repo), branch: str(flags.branch), url: str(flags.url), title: str(flags.title), askAuthors: authors }, caller());
+      const lineage = flags.parent === undefined ? {} : lineageOf(p, str(flags.parent));
+      const t = addTrack(p, { kind: 'branch', repo: str(flags.repo), branch: str(flags.branch), url: str(flags.url), title: str(flags.title), askAuthors: authors, ...lineage }, starter());
+      if (lineage.parentId) recordTracked(p, t);
       refreshState(p);
       ensureHub(p);
       const blind = !t.branch && !sessionIdOf(t.url);
@@ -1246,11 +1335,22 @@ export function main(argv, p = paths()) {
       console.log(JSON.stringify({ ok, ...(ok ? {} : { reason: id ? `no track has the id ${id} (see cloud-pilot status --json)` : 'usage: cloud-pilot untrack --id <id> (see cloud-pilot status --json)' }) }));
       return;
     }
+    case 'follow-ups': {
+      const list = listFollowUps(p);
+      console.log(flags.json ? JSON.stringify({ ok: true, follow_ups: list }) : followUpLines(list).join('\n'));
+      return;
+    }
     case 'dismiss': {
+      if (flags['follow-up'] !== undefined) {
+        const ok = dismissFollowUp(p, str(flags['follow-up']));
+        if (ok) refreshState(p); else process.exitCode = 1;
+        console.log(JSON.stringify({ ok, ...(ok ? { follow_up: str(flags['follow-up']) } : { reason: 'no open follow-up has that id (see cloud-pilot follow-ups)' }) }));
+        return;
+      }
       const id = flags.id ? String(flags.id) : '';
       const pr = Number(flags.pr);
       if (!id && !(typeof flags.repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(flags.repo) && Number.isInteger(pr) && pr > 0)) {
-        throw new Error('usage: cloud-pilot dismiss --id <trackId> | --repo owner/name --pr N');
+        throw new Error('usage: cloud-pilot dismiss --id <trackId> | --repo owner/name --pr N | --follow-up <id>');
       }
       const ids = dismiss(p, { id, repo: flags.repo, pr });
       console.log(JSON.stringify({ ok: ids.length > 0, tracks: ids }));
@@ -1295,7 +1395,7 @@ export function main(argv, p = paths()) {
       cmdDaemon(p).catch((err) => { log(p, `daemon crashed: ${String(err?.stack || err).split('\n').slice(0, 3).join(' | ')}`); process.exitCode = 1; });
       return;
     default:
-      throw new Error('usage: hub.mjs track|track-repo|watch|unwatch|untrack|dismiss|wait|status|stop|doctor|daemon (see the header)');
+      throw new Error('usage: hub.mjs track|track-repo|watch|unwatch|untrack|dismiss|wait|status|follow-ups|hub ensure|stop|doctor|daemon (see the header)');
   }
 }
 

@@ -2,7 +2,7 @@
 // cloud-pilot: let Claude Code (CLI) run work in Claude Code cloud sessions by itself: start them, track them on
 // GitHub, wait for what they need, and answer their questions with a signed reply. Node 18+, no npm install.
 //
-//   cloud-pilot start --brief-file <file> [--cwd <repo>] [--branch claude/<slug>]   start a cloud session and track it
+//   cloud-pilot start --brief-file <file> [--cwd <repo>] [--branch claude/<slug>] [--parent <track id>]   start a cloud session and track it
 //   cloud-pilot track --repo owner/name [--branch claude/<slug>] [--url <link>] [--title <text>]
 //   cloud-pilot watch --repo owner/name | unwatch --repo owner/name   track new claude/* branches by themselves
 //   cloud-pilot race --brief-file <file> [--n 2..3] [--transfer-from <id>] | race check|settle|status --race <id>   2-3 cloud sessions on one task, the first verified wins
@@ -10,6 +10,8 @@
 //   cloud-pilot take [--settle-sec 60] [--hold | --ack]  this session's events now, no waiting (for a plugin such as kit-cloud)
 //   cloud-pilot account [--ok <name>]         accounts set aside after a no-push; --ok once the cause is fixed
 //   cloud-pilot status [--all] [--json] | untrack --id <id> | dismiss --id <id> | --repo o/n --pr N | stop | doctor
+//   cloud-pilot follow-ups [--json] | dismiss --follow-up <id>   next sessions your cloud sessions suggested, and their state
+//   cloud-pilot hub ensure                    start the hub if it is not running and a session is tracked (for a logon job)
 //   cloud-pilot channel keygen|fingerprint|setup <repo>|ask|wait   signed question channel
 //   cloud-pilot questions --repo owner/name --pr N [--all]   open questions with their question_sha256
 //   cloud-pilot answer --repo owner/name --pr N --id <id> --question-sha256 <hash> --answer "<text>"
@@ -20,7 +22,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const HUB_VERBS = new Set(['track', 'track-repo', 'watch', 'unwatch', 'untrack', 'dismiss', 'wait', 'wait-begin', 'wait-take', 'wait-end', 'take', 'account', 'status', 'stop', 'doctor', 'daemon']);
+const HUB_VERBS = new Set(['track', 'track-repo', 'watch', 'unwatch', 'untrack', 'dismiss', 'wait', 'wait-begin', 'wait-take', 'wait-end', 'take', 'account', 'status', 'stop', 'doctor', 'daemon', 'follow-ups', 'hub']);
 
 export function version() {
   try { return JSON.parse(readFileSync(join(ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).version ?? '0.0.0'; } catch { return '0.0.0'; }

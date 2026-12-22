@@ -15,6 +15,8 @@ cloud-pilot track-repo --repo owner/name [--release-tree <clean checkout>]   # e
 cloud-pilot untrack --id <id>
 cloud-pilot status [--all] [--json]          # what waits for someone, what runs, what ended; --all also rows followed elsewhere
 cloud-pilot doctor                           # node, git, gh and its login, claude, a terminal for it: one JSON line
+cloud-pilot follow-ups [--json]              # next sessions the cloud sessions suggested, and their state
+cloud-pilot hub ensure                       # start the hub if it is not running and a session is tracked; silent
 cloud-pilot stop
 bash hub-wait.sh [--max-min 240] [--settle-sec 60]   # wait for this session's events (run in the background)
 cloud-pilot take [--settle-sec 60] [--hold]  # one look, no waiting: this session's events, then gone from the queue
@@ -51,7 +53,7 @@ sets in its tool shells. `track`, `watch` and `wait` start the hub when it is no
   answer 20 min after the hub first saw it, then every hour, at most 8 times; fields `pr`, `pr_url`, `waiting_min`,
   `reminder`; the person also gets a desktop notification each time), `no-push` (urgent, once: a track registered
   with its session link saw no branch, commit or PR 20 min after it was made, or `CLOUD_PILOT_NO_PUSH_MIN`; see
-  "Accounts set aside" below), `stalled` (1 h quiet),
+  "Accounts set aside" below), `stalled` (1 h quiet, and the nudge below did not help; `nudge: {sent, reason}`), `follow-up` (see below),
   `abandoned` (4 h quiet with no PR; 72 h with a PR waiting), `error` (3 failed rounds in a row, reported once; not for a
   lost connection, which only `status` shows). A track ends with a final `error` after 24 h of polls answered
   "no access" or "not found". Being offline or signed out never ends one while its local session is open; with that
@@ -66,6 +68,24 @@ sets in its tool shells. `track`, `watch` and `wait` start the hub when it is no
   GitHub text): read the failing checks or merge the base branch in, fix, run the checks, push, do not merge. At most 2 per
   head commit and kind. It is `claude -p "<notice>" --cloud <session>` as the account that started the session, in the
   background; the event carries `autofix: {sent, reason}` and the outcome goes to `hub.log`.
+- Nudge of a silent session (same switch, also `CLOUD_PILOT_NUDGE=0`): a session started or tracked here that is quiet for
+  1 h gets the default text of `nudge` once per silence, at most 4 times in all. `stalled` follows 30 min later if the silence
+  lasts, or at once when nothing could be sent. A session whose status line says it is blocked or waiting gets none.
+- `follow-up`: a `NEXT-SESSION: <slug> | <goal> | local=yes|no` line in the PR body of a session started or tracked here, told
+  once when the PR is merged, or when its first line is `DONE:` / `XONG:` and it is closed or untouched for 10 min. The PR is
+  read for 30 more minutes after it ended, for a line written late. Fields: `slug`, `untrusted_goal`, `untrusted_details` (the
+  section `### NEXT-SESSION <slug>`, up to 4000 characters), `local`, `depth`, `allowed`, `reason`, `follow_up_id`, `note`
+  (what to do). The limits (depth 2, 2 per PR, 6 started in 24 h, a slug once per repository, none while the session says
+  it is blocked; a line told then is told again once it no longer does) are kept in `follow-ups.json`; `start --parent` checks them again and refuses past them.
+- Stand-in lead (off; `CLOUD_PILOT_LEAD=1`): an urgent event that waited 30 min since the hub first saw its session gone (counted again after a restart of the
+  hub or a sleep of over 5 min) starts one
+  `claude -p` in that session's repository folder and account, the prompt on its standard input, no permission flag. One at
+  a time, `CLOUD_PILOT_LEAD_MAX_DAY` (8) in 24 h, killed after 30 min, when the hub stops or when its session is open again, at most 2 tries per event,
+  none for events older than 24 h. State in `lead.json`; the events stay queued with `stand_in: {state, started_at, ended_at, why,
+  untrusted_for_person}` (`state`: `running`, `done` or `failed`). Sessions it starts
+  belong to the closed session. `status` shows the running or last one and what it left for the person.
+- `hub ensure` for a logon job: the hub then has the job's environment, so settings kept in the `env` block of
+  Claude's `settings.json` do not reach it; set them for the job too.
 - Alerts (off unless set): for each event whose kind is in `CLOUD_PILOT_NOTIFY_KINDS` the hub runs
   `CLOUD_PILOT_NOTIFY_CMD` and/or posts to ntfy. Neither is waited for; the command is killed after 15 s and failures
   only go to `hub.log`. See the settings below.

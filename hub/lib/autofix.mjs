@@ -4,6 +4,7 @@
 import { setting } from './config.mjs';
 import { sendToSessionAsync, sessionOfTrack, alternatesOf } from './send.mjs';
 import { resolveClaude } from '../../start/lib.mjs';
+import { DEFAULT_TEXT } from '../nudge.mjs';
 
 export const AUTOFIX_MAX = 2;
 // Across commits too: a check the session cannot fix (a missing secret) fails again on every push, so a track gets at
@@ -11,6 +12,9 @@ export const AUTOFIX_MAX = 2;
 export const AUTOFIX_TOTAL = 4;
 export const AUTOFIX_COOLDOWN_MS = 30 * 60_000;
 const KEEP = 50;
+
+// A session that went silent is told once per silence to go on (the text of `cloud-pilot nudge`), at most this often.
+export const STALL_NUDGE_MAX = 4;
 
 export const autofixOff = (env = process.env) => setting('AUTOFIX', env) === '0';
 
@@ -64,4 +68,21 @@ export function startAutofix(track, ev, pr, { env = process.env, send = sendToSe
   } catch (err) {
     return { sent: false, reason: String(err?.message ?? err).slice(0, 200) };
   }
+}
+
+// For a stalled session, before its local session hears of it. Decides now and returns { sent, reason }; the send runs in
+// the background, and onFail(reason) says that it never arrived.
+export function startStallNudge(track, { env = process.env, send = sendToSessionAsync, claude, log = () => {}, tracked = [], onFail = () => {} } = {}) {
+  if (autofixOff(env) || setting('NUDGE', env) === '0') return { sent: false, reason: 'off (CLOUD_PILOT_AUTOFIX=0 or CLOUD_PILOT_NUDGE=0)' };
+  const found = sessionOfTrack(track);
+  if (!found) return { sent: false, reason: 'no session link on the track' };
+  const memo = track.memo && typeof track.memo === 'object' ? track.memo : (track.memo = {});
+  if ((memo.stallNudges ?? 0) >= STALL_NUDGE_MAX) return { sent: false, reason: `limit reached: ${STALL_NUDGE_MAX} nudges already sent to this session` };
+  const exe = claude ?? resolveClaude(env);
+  if (exe.error) return { sent: false, reason: exe.error };
+  memo.stallNudges = (memo.stallNudges ?? 0) + 1;
+  const done = (reason) => { log(`nudge ${track.id}: ${reason ? `not sent: ${reason}` : 'sent'}`); if (reason) onFail(reason); };
+  new Promise((resolve) => resolve(send(DEFAULT_TEXT, found, { env, claude: exe, alternates: alternatesOf(tracked, found) })))
+    .then((r) => done(r?.sent ? '' : String(r?.reason ?? 'unknown')), (err) => done(String(err?.message ?? err).slice(0, 200)));
+  return { sent: true };
 }

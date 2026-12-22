@@ -6,6 +6,7 @@ import {
   pendingQuestions, staleQuestions, stripHidden, displayQuestion, fileNames, isAgentConfigPath, PR_FILES_PAGE, PR_FILES_PAGES,
 } from './asks.mjs';
 import { sessionFromBody, sessionIdOf } from './send.mjs';
+import { parseFollowUps } from './followup.mjs';
 
 const toMs = (iso) => (iso ? Date.parse(iso) : NaN);
 
@@ -167,6 +168,7 @@ async function containedBranches(api, repo, branchTracks, branches, current, pre
 }
 
 function prFact(p) {
+  const followUps = parseFollowUps(p.body);
   return {
     number: p.number, state: p.state, merged: Boolean(p.merged_at), mergedSha: p.merge_commit_sha ?? null,
     draft: p.draft === true, url: p.html_url, title: stripHidden(String(p.title ?? '')).slice(0, 200),
@@ -175,6 +177,7 @@ function prFact(p) {
     updatedMs: toMs(p.updated_at), headRepo: headRepoOf(p), baseRef: typeof p.base?.ref === 'string' ? p.base.ref : '',
     // The cloud session that made the PR, from the link Claude Code ends its body with (an id only, never body text).
     sessionId: sessionFromBody(p.body)?.sessionId ?? '',
+    ...(followUps.length ? { followUps } : {}),
   };
 }
 
@@ -215,9 +218,10 @@ export const claudeRefs = (rows) => (Array.isArray(rows) ? rows : [])
   .filter((r) => r.branch.startsWith('claude/'));
 
 // tracks: the active tracks of this repo. publicKey: kit-channel key (null = no answer verifies).
+// also: branches of tracks that ended just now, whose PR is still read when the list holds it (it costs no call).
 // prev: this repo's previous snapshot (reused for PRs that did not change). The PR list is read first and alone; what
 // does not depend on each other after it is read side by side.
-export async function snapshot(api, repo, tracks, { nowMs = Date.now(), publicKey = null, release = () => null, prev = null } = {}) {
+export async function snapshot(api, repo, tracks, { nowMs = Date.now(), publicKey = null, release = () => null, prev = null, also = [] } = {}) {
   const repoKey = repo.toLowerCase();
   // 404 here means no access (wrong login, private repo, renamed): an error, never "no PRs".
   const pulls = await api.get(`repos/${repo}/pulls?state=all&per_page=50&sort=updated&direction=desc`, { notFound: 'throw' }) ?? [];
@@ -241,7 +245,7 @@ export async function snapshot(api, repo, tracks, { nowMs = Date.now(), publicKe
     prs[ref] = prFact(p);
   };
   for (const p of pulls) {
-    if (wholeRepo || watchedBranches.has(p.head?.ref) || (sessions.size && sessions.has(sessionFromBody(p.body)?.sessionId))) take(p);
+    if (wholeRepo || watchedBranches.has(p.head?.ref) || also.includes(p.head?.ref) || (sessions.size && sessions.has(sessionFromBody(p.body)?.sessionId))) take(p);
   }
   // A repo track keeps the PRs that slid out of the window (unchanged), so they are not "opened" again later.
   if (wholeRepo) {

@@ -3,6 +3,7 @@
 import { readJson, writeJson } from './store.mjs';
 import { makeSlots, runAsync } from './exe.mjs';
 import { sessionFromBody } from './send.mjs';
+import { followUpText } from './followup.mjs';
 
 // gh may renew an expiring login (2.103+) inside any call that uses its own stored login, and a kill half way can lose
 // that login: such calls get as long as gh itself may take (60 s for its lock, 120 s for the exchange).
@@ -91,12 +92,13 @@ export const RETRY_MS = 2000;
 const isCompare = (path) => /^repos\/[^/]+\/[^/]+\/compare\//.test(path);
 const pickCompare = (b) => (b && typeof b === 'object' ? { status: b.status, ahead_by: b.ahead_by, behind_by: b.behind_by } : b);
 // One pull request of a list is about 20 KB, so a page of 50 passed CACHE_MAX_BODY and was downloaded on every poll. Kept: the fields
-// poll.mjs reads; of the body its first line (the status line) and the session link at its end.
+// poll.mjs reads; of the body its first line (the status line), its follow-ups and the session link at its end.
 const isPrList = (path) => /^repos\/[^/]+\/[^/]+\/pulls\?/.test(path);
 const pickPrBody = (body) => {
   const first = String(body ?? '').split('\n').find((l) => l.trim()) ?? '';
   const session = sessionFromBody(body);
-  return first.slice(0, 1000) + (session ? `\n${session.url}` : '');
+  const next = followUpText(body);
+  return first.slice(0, 1000) + (next ? `\n${next}` : '') + (session ? `\n${session.url}` : '');
 };
 const pickPr = (p) => ({
   number: p.number, state: p.state, draft: p.draft, html_url: p.html_url, title: p.title, body: pickPrBody(p.body),

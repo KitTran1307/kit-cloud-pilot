@@ -237,7 +237,7 @@ export async function startRace(raw, deps = {}) {
     const argv = ['--brief', w.brief, '--branch', w.branch, '--title', (raw.title ?? 'race') + ' [' + id + ' w' + w.index + ']'];
     for (const k of PASS) if (raw[k] !== undefined) argv.push('--' + k, raw[k]);
     const lines = [];
-    const code = await startMain(argv, { env, out: (l) => lines.push(l) });
+    const code = await startMain(argv, { env, out: (l) => lines.push(l), ...(predecessor?.depth ? { lineage: { parentId: predecessor.parentId, depth: predecessor.depth } } : {}) });
     let res = null;
     try { res = JSON.parse(lines.at(-1) ?? ''); } catch { res = null; }
     if (code === 0 && res?.ok) {

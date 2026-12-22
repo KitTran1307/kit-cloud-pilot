@@ -45,6 +45,8 @@ Usage: node start/index.mjs [--cwd <repo>] (--brief-file <file> | --brief "<text
   --effort <e>            the session's effort level: ${EFFORTS.join(', ')} (default: CLOUD_PILOT_EFFORT)
   --environment <env_id>  the cloud environment to run in (its variables and network); default: the account's default
                           environment, which is usually NOT the one named after the repository
+  --parent <track id>     the tracked session whose follow-up this is: counts against the limits for sessions that
+                          suggest sessions (depth 2, 2 per PR, 6 in 24 hours) and refuses the start past them
   --no-track              do not register the session with the cloud-pilot hub
   --help                  this text
 
@@ -57,7 +59,7 @@ CLOUD_PILOT_EFFORT, CLOUD_PILOT_DENY_MODELS, CLOUD_PILOT_PYTHON, CLOUD_PILOT_DIR
 
 // ---- arguments ------------------------------------------------------------------------------------------------------
 
-const VALUE_FLAGS = new Set(['cwd', 'brief', 'brief-file', 'branch', 'title', 'timeout', 'permission-mode', 'model', 'effort', 'environment']);
+const VALUE_FLAGS = new Set(['cwd', 'brief', 'brief-file', 'branch', 'title', 'timeout', 'permission-mode', 'model', 'effort', 'environment', 'parent']);
 // A claude.ai cloud environment id (GET /v1/environment_providers lists them as environment_id).
 export const ENVIRONMENT_RE = /^env_[A-Za-z0-9]{6,64}$/;
 const BOOL_FLAGS = new Set(['no-track', 'help']);
@@ -94,6 +96,8 @@ export function parseArgs(argv) {
   if (raw['permission-mode'] !== undefined) checkMode(raw['permission-mode']);
   if (raw.model !== undefined) checkModel(raw.model);
   if (raw.effort !== undefined) checkEffort(raw.effort);
+  if (raw.parent !== undefined && !/^[\w-]{1,64}$/.test(raw.parent)) throw new StartError('usage: --parent is a track id (see cloud-pilot status --json)');
+  if (raw.parent !== undefined && raw['no-track']) throw new StartError('usage: --parent needs the session tracked: leave --no-track out');
   if (raw.environment !== undefined && !ENVIRONMENT_RE.test(raw.environment)) throw new StartError('usage: --environment must be a cloud environment id (env_...)');
   return {
     help: false,
@@ -108,6 +112,7 @@ export function parseArgs(argv) {
     model: raw.model,
     effort: raw.effort,
     environment: raw.environment,
+    parent: raw.parent,
   };
 }
 

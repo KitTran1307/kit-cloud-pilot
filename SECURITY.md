@@ -22,6 +22,13 @@
 - **Auto-handling:** to a session whose CI failed or whose PR has conflicts, the hub sends one fixed sentence written by
   the plugin (repository, PR number, commit, base branch name; no GitHub text), at most twice per commit, as the
   account that started the session. Off with `CLOUD_PILOT_AUTOFIX=0`.
+- **Nudge:** to a session silent for an hour the hub sends one fixed sentence, once per silence, at most 4 times. Off with
+  `CLOUD_PILOT_NUDGE=0` or `CLOUD_PILOT_AUTOFIX=0`.
+- **Follow-ups** never start by themselves: the hub only passes a suggestion on, as `untrusted_*` text with limits it keeps itself.
+- **Stand-in (off unless `CLOUD_PILOT_LEAD=1`):** starts `claude -p` in the repository folder of a session that is closed,
+  with nobody watching. It reads pull request text, marked as data, and acts with the permissions your own Claude
+  settings give; the plugin adds no permission flag. If your settings allow everything, so may it: turn it on only
+  where you would let Claude work unattended. One at a time, 8 in 24 hours, 30 minutes each by default.
 - **Signing key:** Ed25519, created by `channel keygen` outside any git working tree (refused inside one), never
   printed, never copied by `channel setup` (which installs only the public key and its fingerprint).
 - **Untrusted text:** titles, comments and questions from GitHub are passed on only as `untrusted_*` fields with

@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.21.0
+
+- **A cloud session can suggest the next one.** It writes a `NEXT-SESSION` line in its pull request; once that is merged or
+  done, your local Claude gets a `follow-up` event and starts it, does it on your machine or asks you. Limits stop chains
+  (2 deep, 2 per pull request, 6 in 24 hours) and survive restarts. `cloud-pilot follow-ups` lists them,
+  `dismiss --follow-up <id>` closes one, `start` and `track` take `--parent <track id>`, and `status` shows the depth.
+- **A silent session is told once to carry on** before your local session is woken for it. Off with `CLOUD_PILOT_NUDGE=0`.
+- **A stand-in for a closed session (off by default).** With `CLOUD_PILOT_LEAD=1` an urgent event that waited 30 minutes for a
+  session you closed is handled by one `claude -p` run, with your own permission settings and a daily limit. It ends when
+  you open that session again; what it leaves to you is in a notification, in `status` and with the event.
+- **`cloud-pilot hub ensure`** starts the hub after a restart of the computer when sessions are still tracked, for a job at logon.
+
 ## 1.20.0
 
 - **News from GitHub arrives on time again.** The hub reads your repositories side by side: a round that took minutes on a

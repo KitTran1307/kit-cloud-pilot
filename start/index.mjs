@@ -4,16 +4,17 @@
 //
 //   node start/index.mjs [--cwd <repo>] (--brief-file <file> | --brief "<text>") [--branch claude/<slug>]
 //                        [--title "<text>"] [--timeout <sec>] [--permission-mode <m>]
-//                        [--model <m>] [--effort <e>] [--environment <env_id>] [--no-track] [--help]
+//                        [--model <m>] [--effort <e>] [--environment <env_id>] [--parent <track id>] [--no-track] [--help]
 //
 // `claude --cloud <brief>` takes the brief as a command-line argument, so it is visible in the process list while the
 // client runs: never put secrets in a brief.
 import { appendFileSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { addTrack, ensureHub, caller, accountName, originOf, refreshState } from '../hub/hub.mjs';
+import { addTrack, ensureHub, starter, accountName, originOf, refreshState } from '../hub/hub.mjs';
 import { paths, hubDir, privateDir, privateFile, writeJson } from '../hub/lib/store.mjs';
 import { asideMessage, setAsideOf } from '../hub/lib/accounts.mjs';
+import { reserveStart, settleStart } from '../hub/lib/followup.mjs';
 import { rmSync, writeFileSync } from 'node:fs';
 import { setting } from '../hub/lib/config.mjs';
 import {
@@ -86,7 +87,7 @@ function isDirectory(dir) {
 }
 
 // Registers the session with the hub. The session is already running, so nothing here may fail the start.
-function track({ args, env, cwd, me, url, title, branch, p, spawnHub, sessionId, brief }) {
+function track({ args, env, cwd, me, url, title, branch, p, spawnHub, sessionId, brief, lineage }) {
   if (!args.track) return 'skipped: --no-track';
   if (!me.gh) {
     return originOf(cwd) ? `skipped: origin is not recognised as GitHub; if it is, run: cloud-pilot track --repo <owner/name>${branch ? ` --branch ${branch}` : ''} --url "${url}"`
@@ -94,7 +95,7 @@ function track({ args, env, cwd, me, url, title, branch, p, spawnHub, sessionId,
   }
   const briefFile = keepBrief(p, sessionId, brief); // only for a tracked session: the hub deletes it with the track
   try {
-    const t = addTrack(p, { kind: 'branch', repo: me.gh, branch, url, title, briefFile }, me, Date.now(), env);
+    const t = addTrack(p, { kind: 'branch', repo: me.gh, branch, url, title, briefFile, ...lineage }, me, Date.now(), env);
     const hub = { id: t.id };
     refreshState(p);
     try { ensureHub(p, { spawnHub }); } catch (err) { hub.daemon = `not started: ${String(err?.message ?? err).slice(0, 200)}`; }
@@ -127,13 +128,16 @@ function logStart(p, row) {
   } catch { /* the log never breaks a start */ }
 }
 
-// opts (tests): env, out(line), start({ argv, cwd, env }) -> handle, spawnHub(p), settleMs.
+// opts (tests): env, out(line), start({ argv, cwd, env }) -> handle, spawnHub(p), settleMs. lineage: { parentId, depth } of a
+// session that takes another one's place (race.mjs).
 // A handle is { onData(fn), onClose(fn), stop(), explain?(info) }, see startPty in runner.mjs.
 export async function main(argv, opts = {}) {
   const env = opts.env ?? process.env;
   const out = opts.out ?? ((line) => { process.stdout.write(`${line}\n`); });
   const say = (obj) => out(JSON.stringify(obj));
   let handle = null;
+  let reserved = null; // the place of a follow-up, given back when no session came of it
+  const settle = (res) => { if (!reserved) return; const { p, id } = reserved; reserved = null; try { settleStart(p, id, res); } catch { /* it reads open again by itself */ } };
   try {
     const args = parseArgs(argv);
     if (args.help) { out(USAGE.trimEnd()); return 0; }
@@ -160,6 +164,16 @@ export async function main(argv, opts = {}) {
     const envEffort = setting('EFFORT', env);
     const effort = args.effort ?? (envEffort ? checkEffort(envEffort) : undefined);
 
+    let lineage = opts.lineage ?? {};
+    if (args.parent) {
+      const p = paths(hubDir(env));
+      try {
+        const { id, ...rest } = reserveStart(p, args.parent, branch);
+        reserved = { p, id };
+        lineage = rest;
+      } catch (err) { throw new StartError(String(err?.message ?? err)); }
+    }
+
     let settingsFile;
     if (args.environment) {
       // Written whole and renamed into place: two starts with the same id never let claude read a half-written file.
@@ -173,6 +187,7 @@ export async function main(argv, opts = {}) {
     handle = null;
 
     if (res.kind === 'prompt') throw new StartError(promptError(res.prompt, cwd), { prompt: res.prompt, tail: tailOf(res.text) });
+    if (res.kind === 'timeout') settle({ started: true }); // it may exist
     if (res.kind === 'timeout') throw new StartError(`no cloud session URL within ${args.timeoutSec}s. A cloud session may already have been created: check claude.ai/code before starting again`, { tail: tailOf(res.text) });
     if (res.kind === 'exit') {
       const why = explain ? explain(res.info) : '';
@@ -180,14 +195,17 @@ export async function main(argv, opts = {}) {
       throw new StartError(why || `claude ended before it created a cloud session${code === null ? '' : ` (exit code ${code})`}`, { tail: tailOf(res.text) });
     }
 
-    const me = caller(env, cwd);
+    const me = starter(env, cwd);
     const p = paths(hubDir(env));
-    const hub = track({ args, env, cwd, me, url: res.url, title, branch, p, spawnHub: opts.spawnHub, sessionId: res.sessionId, brief });
+    const hub = track({ args, env, cwd, me, url: res.url, title, branch, p, spawnHub: opts.spawnHub, sessionId: res.sessionId, brief, lineage });
+    settle({ started: true, trackId: hub?.id });
+    if (lineage.parentId) refreshState(p);
     logStart(p, { time: new Date().toISOString(), account, repo: me.gh, branch, title, session_id: res.sessionId, url: res.url });
     say({ ok: true, session_id: res.sessionId, url: res.url, account_dir: env.CLAUDE_CONFIG_DIR ?? '', account, repo: me.gh, branch, environment: args.environment ?? 'default', hub });
     return 0;
   } catch (err) {
     if (handle) { try { await handle.stop(); } catch { /* already gone */ } }
+    settle({ started: false });
     const extra = err instanceof StartError ? err.extra : {};
     const error = err instanceof StartError ? err.message : `unexpected error: ${err?.message ?? err}`;
     say({ ok: false, error, ...(extra.prompt ? { prompt: extra.prompt } : {}), ...(extra.tail ? { tail: extra.tail } : {}), ...(extra.setAside ? { set_aside: extra.setAside } : {}) });

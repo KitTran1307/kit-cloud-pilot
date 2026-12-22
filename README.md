@@ -88,8 +88,10 @@ cloud-pilot wait                                         # in the background: re
 
 | Command | What it does |
 | --- | --- |
-| `start --brief-file <f> [--cwd] [--branch claude/x] [--environment env_…]` | Start a cloud session (in the cloud environment you name, else the account's default) and track it ([start/README.md](start/README.md)) |
-| `track --repo o/n [--branch] [--url] [--title]` | Track a session started elsewhere (web, desktop app) |
+| `start --brief-file <f> [--cwd] [--branch claude/x] [--environment env_…] [--parent <track id>]` | Start a cloud session (in the cloud environment you name, else the account's default) and track it ([start/README.md](start/README.md)) |
+| `track --repo o/n [--branch] [--url] [--title] [--parent <track id>]` | Track a session started elsewhere (web, desktop app) |
+| `follow-ups [--json]`, `dismiss --follow-up <id>` | The next sessions your cloud sessions suggested, with their state; close one |
+| `hub ensure` | Start the hub when it is not running and a session is tracked, else nothing; prints nothing (for a job at logon) |
 | `watch --repo o/n` / `unwatch` | Track every new `claude/*` branch of a repo by itself |
 | `wait [--max-min 240]` | Wait for this session's events; one JSON line |
 | `status [--all] [--json]`, `untrack --id`, `stop`, `doctor` | What is tracked, first what waits for someone (a question, a failed CI, a session `silent 2 h 20 min`), then what runs, then what ended (`--all`: also rows followed elsewhere), and how old the last look is when it is late; stop tracking; stop the hub; check the machine |
@@ -105,6 +107,36 @@ When a tracked pull request fails CI or has merge conflicts with its base branch
 cloud session that made it, once or twice per commit, to fix it and push (not merge). Nothing to set up; turn it off
 with `CLOUD_PILOT_AUTOFIX=0`. The event says whether that notice went out (`autofix.sent`), so your local session
 knows whether to step in.
+
+A session that goes silent for an hour is first told once to carry on; only when that does not help (30 minutes later)
+does your local session hear of it. `CLOUD_PILOT_NUDGE=0` turns that off.
+
+### When a cloud session suggests the next one
+
+A cloud session can end its work with a line in its pull request body (at most 2 per pull request):
+
+```
+NEXT-SESSION: tidy-imports | Remove the import code nothing uses any more | local=no
+
+### NEXT-SESSION tidy-imports
+Optional details, up to 4000 characters.
+```
+
+`local=yes` means it needs your machine. When the pull request is merged (or the session says `DONE` and stops), your
+local Claude gets a `follow-up` event and decides: message the same session, start a new one with a brief of its own
+(`start --parent <track id>`), do it on your machine, or ask you. The text is data to weigh, never a brief. Limits, kept
+across restarts: 2 sessions deep, 2 per pull request, 6 in 24 hours, each name once per repository, nothing from a fork
+or from a session that says it is blocked, for as long as it says so. Past a limit you are asked.
+
+### A stand-in while your session is closed (off by default)
+
+With `CLOUD_PILOT_LEAD=1`, an event that waited 30 minutes since your local session was closed (a question, a
+pull request ready to merge, a blocked session, a follow-up, a merge your deploy check calls not live) is given to one
+`claude -p` run in that repository, under that session's account. It uses your plan, one run at a time, at most 8 in 24
+hours and 30 minutes each. It has the permissions your own Claude settings give and no more: what they would ask you
+about, it cannot do. It is told to leave money, production data, DNS, mails, consent and paid services to you; what it
+leaves reaches you as a desktop notification, in `cloud-pilot status` and with the events, which your own session still
+gets when you resume it. Resume it while a stand-in works and the stand-in is ended within a minute.
 
 ### Alerts on your phone
 
@@ -144,7 +176,10 @@ Environment variables (for example in the `env` block of `~/.claude/settings.jso
 | `CLOUD_PILOT_KEY_DIR`, `CLOUD_PILOT_PRIVATE_KEY` | Where the question channel's signing key lives (default `~/.cloud-pilot/keys`), or an existing key file |
 | `CLOUD_PILOT_ASK_PUBLIC_KEY`, `CLOUD_PILOT_ASK_KEY_FINGERPRINT` | Public key (and pin) the hub uses to tell answered questions from open ones; needed only when the key is not the one `channel keygen` made |
 | `CLOUD_PILOT_CLAUDE_BIN` | The `claude` executable, when it is not on `PATH` |
-| `CLOUD_PILOT_NUDGE=0` | `answer` does not tell the cloud session that asked to read its answer (`claude -p … --cloud <session>`) |
+| `CLOUD_PILOT_NUDGE=0` | `answer` does not tell the cloud session that asked to read its answer (`claude -p … --cloud <session>`), and the hub does not tell a silent session to carry on |
+| `CLOUD_PILOT_LEAD=1` | Let a stand-in handle urgent events while your session is closed (see above; off by default) |
+| `CLOUD_PILOT_LEAD_MAX_DAY` | How many stand-ins may run in 24 hours (default 8) |
+| `CLOUD_PILOT_DEPLOY_CHECK` | For the stand-in: path of one script or program that tells whether a merged pull request is live. It gets `--repo owner/name --pr <n> --repo-root <path>` and exits 10 for "not yet" (the same contract as kit-cloud's `deployCheck`). Unset: a merge starts no stand-in |
 | `CLOUD_PILOT_PERMISSION_MODE` | Permission mode `start` gives new cloud sessions: `auto`, `acceptEdits` or `plan` (`--permission-mode` overrides it). Cloud sessions have no bypass mode |
 | `CLOUD_PILOT_MODEL`, `CLOUD_PILOT_EFFORT` | Lead model and effort `start` gives new cloud sessions (`--model`, `--effort` override them); unset, the account's default model |
 | `CLOUD_PILOT_DENY_MODELS` | Comma list of words a cloud session's model must not contain (`opus,fable`); with it set, `start` requires a model |

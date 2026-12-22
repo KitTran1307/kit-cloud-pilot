@@ -77,6 +77,7 @@ node start/index.mjs [--cwd <repo>] (--brief-file <file> | --brief "<text>") [op
 | `--model <m>` | The session's lead model: an alias (`sonnet`, `haiku`) or a full name (default `CLOUD_PILOT_MODEL`, else the account default). |
 | `--effort <e>` | The session's effort level (default `CLOUD_PILOT_EFFORT`). |
 | `--environment <env_id>` | The cloud environment the session runs in (its variables, network and setup script). Without it `claude --cloud` uses the account's default environment (the one `/remote-env` in claude picks), which may belong to another project and carry its variables. Passed to claude as a `--settings` file that sets `remote.defaultEnvironmentId`, for this start only. |
+| `--parent <track id>` | The tracked session whose follow-up this is. The new one is one level deeper; past the limits (2 deep, 2 per pull request, 6 in 24 hours, a name once per repository) the start is refused before anything runs. Not together with `--no-track`. |
 | `--no-track` | Do not register the session with the hub. |
 | `--help` | Print the usage text (the only output that is not JSON) and exit 0. |
 

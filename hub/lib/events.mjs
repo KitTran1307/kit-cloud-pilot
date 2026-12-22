@@ -26,6 +26,10 @@ const URGENT_TEXT = /WAITING FOR YOU|BLOCKED|CH\u1edc B\u1ea0N|K\u1eb8T/;
 // A PR status line (the body's first line) saying the session finished: ready-to-merge needs no quiet stretch then.
 // Anchored to a separator ("DONE:", "XONG —"): "Done-ish" or "done, but still pushing" is not it.
 const DONE_TEXT = /^\W*(DONE|XONG)\s*(?::|\u2013|\u2014|-(?=\s))/i;
+// A status line that starts with the word for "blocked": what the session suggests waits with it.
+const BLOCKED_TEXT = /^\W*(BLOCKED|K\u1eb8T)(?![\p{L}\p{N}])/iu;
+// A stalled session is told once to go on; the local session hears of the same silence only this long after that.
+export const NUDGE_GRACE_MS = 30 * 60_000;
 // PR text is compared in NFC: a "KẸT" typed in decomposed form (NFD) is the same word.
 const nfc = (s) => String(s ?? '').normalize('NFC');
 
@@ -61,6 +65,9 @@ const max = (...xs) => Math.max(...xs.filter(Number.isFinite));
 // branch name (the PR title is the PR author's text: it only travels as `untrusted_title`); a title given by the
 // local session (`track --title`, `start`) is kept as `title` (addTrack marks it `localTitle`).
 export const trackTitle = (t) => (t.discoveredBy && !t.localTitle ? t.branch : t.title) || undefined;
+
+/** A PR status line that says the session waits for someone. */
+export const waitsForSomeone = (flag) => URGENT_TEXT.test(nfc(flag));
 
 function ev(track, kind, extra = {}, urgent = false) {
   return { kind, urgent, repo: track.repo, branch: track.branch || undefined, url: track.url || undefined, title: trackTitle(track), trackId: track.id, ...extra };
@@ -217,6 +224,26 @@ function autofixFollowUp(track, pr, memo, nowMs) {
   return out;
 }
 
+// What the session suggests for a next session (followup.mjs), once per slug: when its PR is merged, or it says it
+// finished (DONE / XONG) and the PR is closed or left alone. Only for sessions started or tracked here. The hub adds the
+// limits (admitFollowUps). One told while the PR says it is blocked is told again when it no longer does.
+export function followUpEvents(track, pr, memo, nowMs) {
+  const blocked = BLOCKED_TEXT.test(nfc(pr?.flag));
+  if (blocked) memo.blocked = true; else delete memo.blocked; // start --parent asks for it
+  if (!pr?.followUps?.length || (track.discoveredBy && !track.claimed)) return [];
+  const finished = DONE_TEXT.test(nfc(pr.flag)) && (pr.state === 'closed' || nowMs - pr.updatedMs >= READY_QUIET_MS);
+  if (!pr.merged && !finished) return [];
+  const told = new Set(memo.followUps ?? []);
+  const held = new Set(memo.heldFollowUps ?? []);
+  const fresh = pr.followUps.filter((f) => !told.has(f.slug) || (!blocked && held.has(f.slug)));
+  for (const { slug } of fresh) { told.add(slug); if (blocked) held.add(slug); else held.delete(slug); }
+  if (fresh.length) Object.assign(memo, { followUps: [...told].slice(-50), heldFollowUps: [...held].slice(-50) });
+  return fresh.map((f) => ev(track, 'follow-up', {
+    pr: pr.number, pr_url: pr.url, slug: f.slug, untrusted_goal: f.goal, ...(f.details ? { untrusted_details: f.details } : {}),
+    local: f.local, depth: (track.depth ?? 0) + 1, blocked,
+  }, true));
+}
+
 // A merge conflict, once per PR head (a new push that still conflicts is reported again). base_ref is a name from
 // GitHub: it is passed on only in the shape of a plain branch name.
 function conflictEvent(track, pr, memo) {
@@ -234,6 +261,9 @@ function conflictEvent(track, pr, memo) {
   const safe = typeof base === 'string' && base.length <= 100 && /^[\w./-]+$/.test(base) && !base.includes('..') && !/^[-/]/.test(base);
   return [ev(track, 'conflict', { pr: pr.number, pr_url: pr.url, head: pr.headSha.slice(0, 9), ...(safe ? { base_ref: base } : {}) }, true)];
 }
+
+// The nudge of this silence (memo.stallNudge, written by the hub when it sent one) had its time, or never arrived.
+const nudgeOver = (track, memo, last, nowMs) => memo.stallNudge?.last === last && (Boolean(track.nudgeFailed) || nowMs - memo.stallNudge.ms >= NUDGE_GRACE_MS);
 
 function branchTrack(track, now, nowMs) {
   const memo = { ...(track.memo ?? {}) };
@@ -272,14 +302,14 @@ function branchTrack(track, now, nowMs) {
     events.push(ev(track, 'pr-opened', { pr: pr.number, pr_url: pr.url, ...(pr.title ? { untrusted_title: pr.title } : {}) }));
   }
   if (pr?.merged) {
-    events.push(ev(track, 'merged', { pr: pr.number, pr_url: pr.url, merged_sha: pr.mergedSha, head_sha: pr.headSha, base_ref: pr.baseRef, ...(pr.landed ? { landed: true } : {}) }, true));
+    events.push(ev(track, 'merged', { pr: pr.number, pr_url: pr.url, merged_sha: pr.mergedSha, head_sha: pr.headSha, base_ref: pr.baseRef, ...(pr.landed ? { landed: true } : {}) }, true), ...followUpEvents(track, pr, memo, nowMs));
     active = false;
     view = { state: 'done', detail: pr.landed ? `#${pr.number} landed in ${pr.baseRef || 'its base'} (closed, merged outside GitHub)` : `merged #${pr.number}` };
   } else if (pr && closing(pr)) {
     // Closed unmerged just now: the head may still be pushed into the base branch by hand (see landedCheck). Wait.
     view = { state: 'pr', detail: `PR #${pr.number} closed · checking whether it landed` };
   } else if (pr && pr.state === 'closed') {
-    events.push(ev(track, 'closed', { pr: pr.number, pr_url: pr.url }, true));
+    events.push(ev(track, 'closed', { pr: pr.number, pr_url: pr.url }, true), ...followUpEvents(track, pr, memo, nowMs));
     active = false;
     view = { state: 'closed', detail: `PR #${pr.number} closed unmerged` };
   } else if (memo.sawBranch && !br?.exists && !pr) {
@@ -290,6 +320,7 @@ function branchTrack(track, now, nowMs) {
     const idle = nowMs - last;
     if (pr) events.push(...askEvents(track, pr, memo, nowMs), ...ciEvent(track, pr, memo), ...conflictEvent(track, pr, memo), ...statusEvent(track, pr, memo));
     if (pr) events.push(...autofixFollowUp(track, pr, memo, nowMs));
+    if (pr) events.push(...followUpEvents(track, pr, memo, nowMs));
     if (pr && idle < OPEN_PR_ABANDON_MS) events.push(...readyEvent(track, pr, memo, idle, nowMs));
     const age = nowMs - track.createdMs;
     if (!pr && !memo.sawBranch && !memo.noPush && track.url && !track.discoveredBy && age >= (track.noPushMs ?? NO_PUSH_MS) && age < ABANDON_MS) {
@@ -307,11 +338,13 @@ function branchTrack(track, now, nowMs) {
       events.push(ev(track, 'abandoned', { idle_min: Math.round(idle / 60000), pr_url: pr?.url }, true));
       active = false;
       view = { state: 'abandoned', detail: `abandoned (${Math.round(idle / 3600000)} h idle)` };
-    } else if (idle >= QUIET_MS && memo.stalledAt !== last) {
+    } else if (idle >= QUIET_MS && (memo.stalledAt !== last || nudgeOver(track, memo, last, nowMs))) {
+      const nudged = memo.stalledAt === last;
       memo.stalledAt = last;
+      delete memo.stallNudge;
       // Already told in a stronger way: no push at all, ready to merge for this head, or a question waiting.
       const toldElse = memo.noPush || (pr && ((memo.ready && memo.ready === pr.headSha) || (pr.asks ?? []).length || staleNow(pr, nowMs).length));
-      if (!toldElse) events.push(ev(track, 'stalled', { idle_min: Math.round(idle / 60000), pr_url: pr?.url }));
+      if (!toldElse) events.push(ev(track, 'stalled', { idle_min: Math.round(idle / 60000), pr_url: pr?.url, ...(nudged ? { nudge: { sent: !track.nudgeFailed, ...(track.nudgeFailed ? { reason: track.nudgeFailed } : {}) } } : {}) }));
     }
     if (!view) {
       const mins = Math.round(idle / 60000);
