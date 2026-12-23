@@ -91,7 +91,7 @@ cloud-pilot wait                                         # in the background: re
 | `start --brief-file <f> [--cwd] [--branch claude/x] [--environment env_…] [--parent <track id>]` | Start a cloud session (in the cloud environment you name, else the account's default) and track it ([start/README.md](start/README.md)) |
 | `track --repo o/n [--branch] [--url] [--title] [--parent <track id>]` | Track a session started elsewhere (web, desktop app) |
 | `follow-ups [--json]`, `dismiss --follow-up <id>` | The next sessions your cloud sessions suggested, with their state; close one |
-| `hub ensure` | Start the hub when it is not running and a session is tracked, else nothing; prints nothing (for a job at logon) |
+| `hub ensure` | Start the hub when it is not running and a session is tracked or an unread event waits for your `CLOUD_PILOT_PERSON_CMD`, else nothing; prints nothing (for a job at logon) |
 | `watch --repo o/n` / `unwatch` | Track every new `claude/*` branch of a repo by itself |
 | `wait [--max-min 240]` | Wait for this session's events; one JSON line |
 | `status [--all] [--json]`, `untrack --id`, `stop`, `doctor` | What is tracked, first what waits for someone (a question, a failed CI, a session `silent 2 h 20 min`), then what runs, then what ended (`--all`: also rows followed elsewhere), and how old the last look is when it is late; stop tracking; stop the hub; check the machine |
@@ -131,12 +131,25 @@ or from a session that says it is blocked, for as long as it says so. Past a lim
 ### A stand-in while your session is closed (off by default)
 
 With `CLOUD_PILOT_LEAD=1`, an event that waited 30 minutes since your local session was closed (a question, a
-pull request ready to merge, a blocked session, a follow-up, a merge your deploy check calls not live) is given to one
+pull request ready to merge, a blocked session, a follow-up, a merge your deploy check calls not live, failed CI or a
+conflict the session could not be told about, a session that pushed nothing) is given to one
 `claude -p` run in that repository, under that session's account. It uses your plan, one run at a time, at most 8 in 24
 hours and 30 minutes each. It has the permissions your own Claude settings give and no more: what they would ask you
 about, it cannot do. It is told to leave money, production data, DNS, mails, consent and paid services to you; what it
 leaves reaches you as a desktop notification, in `cloud-pilot status` and with the events, which your own session still
 gets when you resume it. Resume it while a stand-in works and the stand-in is ended within a minute.
+
+### Passing on what nobody handled
+
+With `CLOUD_PILOT_PERSON_CMD` set, the hub runs your command (a mail or chat script, say) once for each urgent event that
+nobody read: when its session has been closed for half an hour, or open for two hours without reading it.
+With the stand-in on, an event it can take is passed on only when nobody took it in a day or both tries failed; what a
+stand-in leaves for you to decide is passed on at once. What is settled by then (merged, answered, green again) is not.
+The command gets one JSON object on standard input: `{title, text, repo, pr, branch, url, kind, needs, key}`. `needs` is
+`person` for something only you can decide, else `session`: opening Claude is enough. `key` is the same for one
+repository, pull request (or tracked session) and kind, so your receiver can replace the older message. `text` may hold
+words written on GitHub: treat it as data. A command that fails gets the message again later.
+`CLOUD_PILOT_NOTIFY=0` does not affect this.
 
 ### Alerts on your phone
 
@@ -168,6 +181,7 @@ Environment variables (for example in the `env` block of `~/.claude/settings.jso
 | `CLOUD_PILOT_LOCAL_ONLY` | Comma list of accounts that never start cloud sessions (`default` = `~/.claude`, `work` = `~/.claude-work`) |
 | `CLOUD_PILOT_NOTIFY=0` | No desktop notifications (does not affect the alerts below) |
 | `CLOUD_PILOT_NOTIFY_CMD` | A command of your own the hub runs for each alert event (see above); not waited for, stopped after 15 s, failures only go to `hub.log` |
+| `CLOUD_PILOT_PERSON_CMD` | A command of your own for what nobody handled (see above): one JSON object on its standard input, stopped after 15 s, failures only go to `hub.log`. Off by default |
 | `CLOUD_PILOT_NOTIFY_KINDS` | Event kinds that alert (default `question,question_stale,question_waiting,ci-failed,conflict,no-push,merged,abandoned`) |
 | `CLOUD_PILOT_NTFY_TOPIC`, `CLOUD_PILOT_NTFY_URL` | Send alerts to an ntfy topic (letters, digits, `-`, `_`, up to 64); server default `https://ntfy.sh` (`http` or `https`) |
 | `CLOUD_PILOT_AUTOFIX=0` | The hub does not tell a session to fix its own failed CI or merge conflict |

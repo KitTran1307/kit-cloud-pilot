@@ -35,6 +35,7 @@ export function paths(dir = hubDir()) {
     briefs: join(dir, 'briefs'),
     followUps: join(dir, 'follow-ups.json'),
     lead: join(dir, 'lead.json'),
+    person: join(dir, 'person.json'),
     // { trackId: ms }: the asks of that track made before then count as handled (cloud-pilot dismiss).
     handled: join(dir, 'handled.json'),
   };

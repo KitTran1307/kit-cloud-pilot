@@ -5,6 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildAskBody, buildAnswerPayload, buildAnswerBody, signAnswer, questionSha256, findVerifiedAnswer, listAsks } from '../channel/cloud/channel.mjs';
 
+// A person command set on this machine must never run from a test.
+for (const k of ['CLOUD_PILOT_PERSON_CMD', 'KIT_HUB_PERSON_CMD']) delete process.env[k];
+
 export const MIN = 60000;
 export const HOUR = 3600000;
 export const T0 = Date.parse('2026-11-05T10:00:00Z');

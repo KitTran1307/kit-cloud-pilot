@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { addTrack, cmdDaemon, IDLE_MS, ownerGone } from '../hub/hub.mjs';
-import { keyOf, LEAD_WAIT_MS, leadEnv, leadLine, makeLead } from '../hub/lib/lead.mjs';
+import { keyOf, LEAD_WAIT_MS, leadEnv, leadLine, leadPrompt, makeLead } from '../hub/lib/lead.mjs';
 import { paths, readJson, writeJson } from '../hub/lib/store.mjs';
 import { MIN, HOUR, T0, tmpDir } from './helpers.mjs';
 
@@ -15,6 +15,7 @@ for await (const c of process.stdin) input += c;
 fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), input, config: process.env.CLAUDE_CONFIG_DIR ?? null, session: process.env.CLAUDE_CODE_SESSION_ID ?? null, forSession: process.env.CLOUD_PILOT_FOR_SESSION }) + '\\n');
 if (process.env.FAKE_MODE === 'hang') setInterval(() => {}, 1000);
 else if (process.env.FAKE_MODE === 'crash') process.exit(3);
+else if (process.env.FAKE_MODE === 'mute') console.log('done');
 else console.log('done\\nFOR THE PERSON: pick a price');
 `;
 const LATE = T0 + LEAD_WAIT_MS;
@@ -29,16 +30,17 @@ const world = ({ mode = '', env = {}, alive = false, ...deps } = {}) => {
   fs.mkdirSync(repo);
   fs.writeFileSync(bin, FAKE);
   const toasts = [];
+  const sent = [];
   let clock = T0;
   let live = alive;
   let fresh = false;
   const lead = makeLead(p, {
-    gapMs: Infinity, gone: () => !live, notify: (_, text) => toasts.push(text), now: () => clock,
+    gapMs: Infinity, gone: () => !live, notify: (_, text) => toasts.push(text), person: (m) => sent.push(m), now: () => clock,
     env: { ...process.env, CLOUD_PILOT_LEAD: '1', CLOUD_PILOT_LEAD_MAX_DAY: '', CLOUD_PILOT_DEPLOY_CHECK: '', CLOUD_PILOT_CLAUDE_BIN: bin, CLAUDE_CODE_SESSION_ID: 'other', FAKE_LOG: calls, FAKE_MODE: mode, ...env }, ...deps,
   });
   let n = 0;
   return {
-    p, lead, toasts, repo, setAlive: (v) => { live = v; },
+    p, lead, toasts, sent, repo, setAlive: (v) => { live = v; },
     calls: () => { try { return fs.readFileSync(calls, 'utf8').trim().split('\n').map((l) => JSON.parse(l)); } catch { return []; } },
     // What was added is first looked at when it happened: that is when its session was seen gone.
     async tick(ms) { if (fresh) { fresh = false; await lead.tick(clock); } clock = ms; return lead.tick(ms); },
@@ -205,6 +207,35 @@ test('a place held by a hub that died is free again; the daily limit counts over
   assert.equal(w.calls().length, 1);
 });
 
+test('the line a stand-in leaves goes to the person command, a run that failed does not', { timeout: 60_000 }, async () => {
+  const w = world();
+  w.add({}, { notify: false });
+  await w.tick(LATE);
+  await w.ended();
+  assert.deepEqual(w.sent.map((m) => [m.repo, m.pr, m.kind, m.needs, m.text, m.key]), [['acme/w', 1, 'ready-to-merge', 'person', 'acme/w: pick a price', 'acme/w:stand-in:' + LATE]]);
+  assert.deepEqual(w.toasts, [], 'notifications are off for this track');
+  const crash = world({ mode: 'crash' });
+  crash.add();
+  await crash.tick(LATE);
+  await crash.ended();
+  assert.deepEqual([crash.toasts.length, crash.sent.length], [1, 0]);
+});
+
+test('a run without its closing line did not finish; a reminder that failed once is tried again', { timeout: 60_000 }, async () => {
+  const mute = world({ mode: 'mute' });
+  mute.add();
+  await mute.tick(LATE);
+  const s = await mute.ended();
+  assert.deepEqual([s.last.ok, s.last.why], [false, 'it ended without its closing line']);
+  const crash = world({ mode: 'crash' });
+  crash.add({ kind: 'question_waiting' }, { view: { state: 'question' } });
+  await crash.tick(LATE);
+  await crash.ended();
+  await crash.tick(LATE + HOUR);
+  await crash.ended();
+  assert.equal(crash.calls().length, 2);
+});
+
 test('only events that still ask for something; merged only when the deploy check says it is not live', { timeout: 60_000 }, async () => {
   const pick = async (e, opts, deps = {}) => {
     const started = [];
@@ -228,6 +259,45 @@ test('only events that still ask for something; merged only when the deploy chec
   assert.equal(await pick(follow, {}, ledger('open')), 1);
   assert.equal(await pick(follow, {}, ledger('dismissed')), 0);
   assert.equal(await pick({ ...follow, allowed: false }, {}, ledger('open')), 0);
+});
+
+test('failed CI and a conflict only when no fix notice went out and they still hold; no-push only for a session that should push', { timeout: 60_000 }, async () => {
+  const pick = async (e, view, memo = {}, title = 'fix login') => {
+    let started = 0;
+    const w = world({ claude: { prefix: ['x'] }, spawn: () => { started += 1; throw new Error('no'); } });
+    const t = w.add(e, { view });
+    const list = readJson(w.p.tracked, []);
+    Object.assign(list.find((x) => x.id === t.id), { memo, title });
+    writeJson(w.p.tracked, list);
+    await w.tick(LATE);
+    return started;
+  };
+  const head = 'abc123def';
+  const full = head + '0'.repeat(31);
+  const unsent = { sent: false, reason: 'no session link' };
+  const ci = { kind: 'ci-failed', head, autofix: unsent };
+  assert.equal(await pick(ci, { ci: 'failure' }, { ciFailed: full }), 1);
+  assert.equal(await pick({ ...ci, autofix: undefined }, { ci: 'failure' }, { ciFailed: full }), 1);
+  assert.equal(await pick({ ...ci, autofix: { sent: true } }, { ci: 'failure' }, { ciFailed: full }), 0);
+  assert.equal(await pick(ci, { ci: 'success' }, {}), 0);
+  assert.equal(await pick(ci, { ci: 'pending' }, { ciFailed: full }), 0);
+  assert.equal(await pick(ci, { ci: 'failure' }, { ciFailed: 'f'.repeat(40) }), 0, 'a newer head has its own event');
+  const conflict = { kind: 'conflict', head, autofix: unsent };
+  assert.equal(await pick(conflict, {}, { conflict: full }), 1);
+  assert.equal(await pick({ ...conflict, autofix: { sent: true } }, {}, { conflict: full }), 0);
+  assert.equal(await pick(conflict, {}, {}), 0);
+  const noPush = { kind: 'no-push', pr: undefined };
+  assert.equal(await pick(noPush, { state: 'silent' }), 1);
+  assert.equal(await pick(noPush, { state: 'silent' }, {}, 'cloud-run nightly'), 0);
+  assert.equal(await pick(noPush, { state: 'working' }, { sawBranch: true }), 0, 'it pushed after all');
+  assert.equal(await pick({ kind: 'abandoned' }, { state: 'abandoned' }), 0);
+  assert.equal(await pick({ kind: 'error' }, {}), 0);
+});
+
+test('the prompt: read the log before taking a no-push over; message the cloud session before fixing its CI or conflict', () => {
+  const text = leadPrompt([]);
+  assert.match(text, /no-push: read the session's log before taking anything over.*push nothing by design/);
+  assert.match(text, /ci-failed and conflict: message the cloud session first.*fix it here only when that session did not act/);
 });
 
 test('an owner resumed under a new pid is no closed session', () => {

@@ -19,6 +19,9 @@
   and is killed after 15 s. On the public ntfy.sh anyone who knows or guesses the topic name can read what is posted
   (repository name, PR number, link): the topic is a secret only by obscurity, so use a long random one or host ntfy
   yourself. No token or sign-in is used or read.
+- **Unhandled events (off unless you set it):** `CLOUD_PILOT_PERSON_CMD` is your own command, read only from your
+  environment. What it is told arrives as JSON on its standard input, never on its command line; its `text` may hold words
+  from GitHub (a branch name, a stand-in's last line), so treat it as data.
 - **Auto-handling:** to a session whose CI failed or whose PR has conflicts, the hub sends one fixed sentence written by
   the plugin (repository, PR number, commit, base branch name; no GitHub text), at most twice per commit, as the
   account that started the session. Off with `CLOUD_PILOT_AUTOFIX=0`.

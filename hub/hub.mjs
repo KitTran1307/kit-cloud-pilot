@@ -28,10 +28,11 @@ import { trackEvents, trackTitle, askReminder, followUpEvents, waitsForSomeone, 
 import { inheritable, route, watchersOf } from './lib/route.mjs';
 import { sessionOfPid, sessionRuns } from './lib/sessions.mjs';
 import { toast } from './lib/notify.mjs';
-import { alertEvents } from './lib/alerts.mjs';
+import { alertEvents, personOn } from './lib/alerts.mjs';
 import { startAutofix, startStallNudge } from './lib/autofix.mjs';
 import { admitFollowUps, dismissFollowUp, followUpLines, lineageOf, listFollowUps, readFollowUps, recordTracked, stateOf } from './lib/followup.mjs';
 import { leadLine, makeLead } from './lib/lead.mjs';
+import { makePerson, unhandledLeft } from './lib/person.mjs';
 import { sessionIdOf } from './lib/send.mjs';
 import { resolveExe, safeCwd } from './lib/exe.mjs';
 import { loadPublicKey } from './lib/asks.mjs';
@@ -1168,8 +1169,8 @@ export function hubPublicKey(env = process.env) {
 
 // The loop goes on while a round reads GitHub (heartbeat, stop, a new track, unread events), so nothing here waits for one.
 // Rounds start `nextInterval` apart; a repo still being read when the next one starts is left out of that one.
-// tickMs, now, poll, lead: for tests.
-export async function cmdDaemon(p, { tickMs = TICK_MS, now = Date.now, poll = pollOnce, lead = makeLead(p, { now, notify: toast, gone: (t) => ownerGone(p, t) }) } = {}) {
+// tickMs, now, poll, lead, person: for tests.
+export async function cmdDaemon(p, { tickMs = TICK_MS, now = Date.now, poll = pollOnce, lead, person } = {}) {
   if (hubAlive(p)) return;
   const startedMs = now();
   heartbeat(p, startedMs, startedMs);
@@ -1185,6 +1186,12 @@ export async function cmdDaemon(p, { tickMs = TICK_MS, now = Date.now, poll = po
   const errors = {};
   const looked = {}; // repo -> start of its last finished look, answered or not
   const answered = { ...(readJson(p.state, {}, { cache: true })?.hub?.looks ?? {}) }; // the same, only answered ones
+  const gone = (t) => ownerGone(p, t);
+  // What the files say of a track is from before this start, or a sleep, until its repository was read; an hour without an answer is enough.
+  let awakeMs = startedMs;
+  const fresh = (t) => !t.active || answered[t.repo] >= awakeMs || now() - awakeMs >= 3600_000;
+  person ??= makePerson(p, { now, gone, fresh });
+  lead ??= makeLead(p, { now, notify: toast, gone, person: person.add });
   let intervalMs = POLL_MS;
   let waiters = 0;
   const show = () => {
@@ -1225,6 +1232,8 @@ export async function cmdDaemon(p, { tickMs = TICK_MS, now = Date.now, poll = po
   let lastBeat = startedMs;
   let lastUnread = 0;
   let leadWork = 0; // events a stand-in may still take (lib/lead.mjs), 0 when it is off
+  let personWork = 0; // events the person command may still have to hear of (lib/person.mjs), 0 when none is set
+  let lastPass = startedMs;
   try {
     for (;;) {
       try {
@@ -1235,10 +1244,12 @@ export async function cmdDaemon(p, { tickMs = TICK_MS, now = Date.now, poll = po
           if ((stop.at ?? 0) >= startedMs) { log(p, 'stop requested'); return; } // an old stop file never kills a new hub
         }
         const nowMs = now();
+        if (nowMs - lastPass > 5 * 60_000) awakeMs = nowMs;
+        lastPass = nowMs;
         if (nowMs - lastBeat >= HEARTBEAT_MS) { heartbeat(p, startedMs, nowMs); lastBeat = nowMs; }
         const active = readJson(p.tracked, []).filter((t) => t.active || endedNow(t, nowMs));
         const waiting = liveWaiters(p).length;
-        if (!active.length && !waiting && !leadWork) {
+        if (!active.length && !waiting && !leadWork && !personWork) {
           idleSince ??= nowMs;
           // Not while an unread event still waits for its desktop notification: nobody else would show it.
           if (nowMs - idleSince >= IDLE_MS && !notifyUnread(p, { nowMs })) { log(p, 'idle: exiting'); return; }
@@ -1247,6 +1258,7 @@ export async function cmdDaemon(p, { tickMs = TICK_MS, now = Date.now, poll = po
           lastUnread = nowMs;
           notifyUnread(p, { nowMs });
           lead.tick(nowMs).then((n) => { leadWork = n; }, () => {});
+          person.tick(nowMs).then((n) => { personWork = n; }, () => {});
         }
         const free = active.filter((t) => !busy.has(t.repo));
         if (free.some((t) => !seen.has(t.id))) nextPoll = Math.min(nextPoll, nowMs + 3000); // a new track: look soon
@@ -1287,7 +1299,7 @@ export function main(argv, p = paths()) {
   if (cmd === 'hub') {
     // For a job at logon: quick, and silent unless called wrongly.
     if (rest.length !== 1 || rest[0] !== 'ensure') throw new Error('usage: cloud-pilot hub ensure');
-    if (readJson(p.tracked, []).some((t) => t.active)) ensureHub(p);
+    if (readJson(p.tracked, []).some((t) => t.active) || (personOn() && unhandledLeft(p))) ensureHub(p);
     return;
   }
   const flags = parseFlags(rest);

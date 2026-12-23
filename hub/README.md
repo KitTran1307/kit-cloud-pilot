@@ -16,7 +16,7 @@ cloud-pilot untrack --id <id>
 cloud-pilot status [--all] [--json]          # what waits for someone, what runs, what ended; --all also rows followed elsewhere
 cloud-pilot doctor                           # node, git, gh and its login, claude, a terminal for it: one JSON line
 cloud-pilot follow-ups [--json]              # next sessions the cloud sessions suggested, and their state
-cloud-pilot hub ensure                       # start the hub if it is not running and a session is tracked; silent
+cloud-pilot hub ensure                       # start the hub if it is not running and a session is tracked (or an event waits for the person command); silent
 cloud-pilot stop
 bash hub-wait.sh [--max-min 240] [--settle-sec 60]   # wait for this session's events (run in the background)
 cloud-pilot take [--settle-sec 60] [--hold]  # one look, no waiting: this session's events, then gone from the queue
@@ -77,7 +77,7 @@ sets in its tool shells. `track`, `watch` and `wait` start the hub when it is no
   section `### NEXT-SESSION <slug>`, up to 4000 characters), `local`, `depth`, `allowed`, `reason`, `follow_up_id`, `note`
   (what to do). The limits (depth 2, 2 per PR, 6 started in 24 h, a slug once per repository, none while the session says
   it is blocked; a line told then is told again once it no longer does) are kept in `follow-ups.json`; `start --parent` checks them again and refuses past them.
-- Stand-in lead (off; `CLOUD_PILOT_LEAD=1`): an urgent event that waited 30 min since the hub first saw its session gone (counted again after a restart of the
+- Stand-in lead (off; `CLOUD_PILOT_LEAD=1`): an urgent event (also `ci-failed` and `conflict` whose fix notice was not sent and that still hold, and `no-push` of a track not titled `cloud-run …`; never `abandoned` or `error`) that waited 30 min since the hub first saw its session gone (counted again after a restart of the
   hub or a sleep of over 5 min) starts one
   `claude -p` in that session's repository folder and account, the prompt on its standard input, no permission flag. One at
   a time, `CLOUD_PILOT_LEAD_MAX_DAY` (8) in 24 h, killed after 30 min, when the hub stops or when its session is open again, at most 2 tries per event,
@@ -89,6 +89,17 @@ sets in its tool shells. `track`, `watch` and `wait` start the hub when it is no
 - Alerts (off unless set): for each event whose kind is in `CLOUD_PILOT_NOTIFY_KINDS` the hub runs
   `CLOUD_PILOT_NOTIFY_CMD` and/or posts to ntfy. Neither is waited for; the command is killed after 15 s and failures
   only go to `hub.log`. See the settings below.
+- Not handled (off unless set): `CLOUD_PILOT_PERSON_CMD` runs once for each urgent event that still lies in a queue after its
+  session was seen closed for 30 min, or open for 2 h (both start over after a restart of the hub or a sleep of over 5 min),
+  unless the hub knows it is settled or a stand-in is due to take it (24 h or two failed tries at most); and for every line
+  a stand-in leaves for the person. Independent of the toast. A merge the deploy check calls live is settled; one it cannot
+  judge is told. After a start or a sleep it waits until the repository was read again. One JSON object on stdin: `{title,
+  text, repo, pr, branch, url, kind, needs, key}` (`needs`: `person` for such a line, else `session`; `branch`: null when
+  nothing was pushed; `key`: `owner/name#pr:kind`, `owner/name@trackId:kind` without a PR, with `:<id>` for a question or a
+  follow-up, `owner/name:stand-in:<start>` for a line). Hidden, killed after 15 s, three at a time. A failed one is tried
+  again after 5, 10, 20 and 40 min, then once a day and at each start of the hub, for 30 days; a message may come twice, with
+  the same key. State in `person.json`; events older than a day when the command is first set are left out. `hub ensure`
+  starts a hub for what is left.
 - `cloud-pilot dismiss --id <trackId> | --repo owner/name --pr N`: the asks of that track (or of every branch track of the PR) made so far count as handled (the local session dealt with them another way): the row stops saying `asking`, reminders stop; a later ask still waits. Kept in `handled.json`.
 - `cloud-pilot nudge --id <trackId> | --repo owner/name --pr N [--text "<message>"]` sends a message to a track's cloud
   session now and prints `{sent, session_url, reason}` (exit 0 even when not sent, 1 for bad arguments).
@@ -183,6 +194,7 @@ this session's account when it is one of them.
 | `CLOUD_PILOT_NOTIFY=0` | No desktop notifications for tracks registered with it set (`CLOUD_PILOT_NO_TOAST=1` also works). |
 | `CLOUD_PILOT_DELETE_MERGED=1` | Tracks registered with it set delete their `claude/*` branch after the PR merges, only while the branch still points at the merged commit. Never for branches found by `watch`. Off by default. |
 | `CLOUD_PILOT_NOTIFY_CMD` | A command of your own, run once per alert event with `CLOUD_PILOT_EVENT_KIND`, `_REPO`, `_BRANCH`, `_PR`, `_URL` (session link, else PR link) and `_URGENT` (1/0) in its environment, never a PR title or other GitHub text. Not waited for, killed after 15 s, failures logged. Read from the environment only, never from a repository. Off by default. |
+| `CLOUD_PILOT_PERSON_CMD` | A command of your own for what nobody handled: events no session read or no stand-in took, and what a stand-in left for the person. One JSON object `{title, text, repo, pr, branch, url, kind, needs, key}` on stdin. Off by default. |
 | `CLOUD_PILOT_NOTIFY_KINDS` | Event kinds that alert (default `question,question_stale,question_waiting,ci-failed,conflict,no-push,merged,abandoned`). |
 | `CLOUD_PILOT_NTFY_TOPIC`, `CLOUD_PILOT_NTFY_URL` | Built-in ntfy: POSTs a line like `ci-failed · owner/repo#7` to the topic (letters, digits, `-`, `_`, up to 64) on the server (default `https://ntfy.sh`; `http` or `https`), with a `Click` header holding the link (left out if it has non-ASCII characters). On the public ntfy.sh anyone who knows the topic can read it: use a long random topic or your own server. No token is used. `CLOUD_PILOT_NOTIFY=0` does not affect these. |
 | `CLOUD_PILOT_AUTOFIX=0` | No notice to a session about its failed CI or conflict. |

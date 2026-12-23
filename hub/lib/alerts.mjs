@@ -55,37 +55,76 @@ export function alertEnv(ev, env = process.env) {
   return out;
 }
 
-/** Run CLOUD_PILOT_NOTIFY_CMD (the person's own command, from their environment only) without waiting for it. */
-export function runNotifyCommand(ev, { env = process.env, spawn = nodeSpawn, log = () => {}, timeoutMs = 15000 } = {}) {
+// The person's own command line in a shell, never waited for. `input` goes to its stdin. `hold` keeps this process alive
+// until the command ends: Windows ends an attached child together with its parent.
+function runShell(cmd, { name, kind, env, input, hold = false, spawn, log, timeoutMs, done = () => {} }) {
+  let over = false;
+  const end = (ok) => { if (!over) { over = true; done(ok); } };
   try {
-    const cmd = setting('NOTIFY_CMD', env);
-    if (typeof cmd !== 'string' || cmd === '') return;
-    const kind = safeFields(ev).kind;
     // Windows: not detached (a detached console process would show a window), and a timeout ends the whole tree.
     const win = process.platform === 'win32';
-    const child = spawn(cmd, { shell: true, detached: !win, stdio: 'ignore', windowsHide: true, cwd: safeCwd(), env: alertEnv(ev, env) });
+    const stdio = input === undefined ? 'ignore' : ['pipe', 'ignore', 'ignore'];
+    const child = spawn(cmd, { shell: true, detached: !win, stdio, windowsHide: true, cwd: safeCwd(), env });
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      log(`alert command failed: timed out (${kind || 'event'})`);
+      end(false);
+      log(`${name} failed: timed out (${kind || 'event'})`);
       try {
         if (!win && child.pid) process.kill(-child.pid); // the whole group: the shell and its children
         else if (win && child.pid) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, cwd: safeCwd() });
         else child.kill();
       } catch { /* already gone */ }
     }, timeoutMs);
-    timer.unref?.();
+    if (!hold) timer.unref?.();
     child.on?.('error', (err) => {
       clearTimeout(timer);
-      log(`alert command failed: ${clip(err?.code ?? err?.message ?? 'error', 120)}`);
+      end(false);
+      log(`${name} failed: ${clip(err?.code ?? err?.message ?? 'error', 120)}`);
     });
     child.on?.('exit', (code, signal) => {
       clearTimeout(timer);
-      if (!timedOut && code !== 0) log(`alert command failed: exit ${code ?? signal} (${kind || 'event'})`);
+      end(code === 0);
+      if (!timedOut && code !== 0) log(`${name} failed: exit ${code ?? signal} (${kind || 'event'})`);
     });
-    child.unref?.();
+    if (input !== undefined) {
+      child.stdin?.on('error', () => {}); // a command that does not read its input
+      child.stdin?.end(input);
+    }
+    if (!hold) child.unref?.();
+  } catch (err) {
+    end(false);
+    try { log(`${name} failed: ${clip(err?.message ?? 'error', 120)}`); } catch { /* logging must not throw either */ }
+  }
+}
+
+/** Run CLOUD_PILOT_NOTIFY_CMD (the person's own command, from their environment only) without waiting for it. */
+export function runNotifyCommand(ev, { env = process.env, spawn = nodeSpawn, log = () => {}, timeoutMs = 15000 } = {}) {
+  try {
+    const cmd = setting('NOTIFY_CMD', env);
+    if (typeof cmd !== 'string' || cmd === '') return;
+    runShell(cmd, { name: 'alert command', kind: safeFields(ev).kind, env: alertEnv(ev, env), spawn, log, timeoutMs });
   } catch (err) {
     try { log(`alert command failed: ${clip(err?.message ?? 'error', 120)}`); } catch { /* logging must not throw either */ }
+  }
+}
+
+export const personOn = (env = process.env) => { const cmd = setting('PERSON_CMD', env); return typeof cmd === 'string' && cmd !== ''; };
+
+/**
+ * Run CLOUD_PILOT_PERSON_CMD for something no session handled. The message goes to stdin as one JSON object, never to
+ * the command line: its text may hold words from GitHub. `key` is the same for one repository, PR (or track) and kind.
+ * `needs`: 'person' for what a stand-in left to them, else 'session'. done(ok) is called once, when the command ended.
+ */
+export function runPersonCommand({ title, text, repo, pr, branch, ev, kind, key, needs = 'session' }, { env = process.env, spawn = nodeSpawn, log = () => {}, timeoutMs = 15000, done } = {}) {
+  try {
+    if (!personOn(env)) return;
+    const cmd = setting('PERSON_CMD', env);
+    const number = Number.isInteger(pr) && pr > 0 ? pr : null;
+    const message = { title, text, repo, pr: number, branch: branch || null, url: alertLink(ev), kind, needs, key };
+    runShell(cmd, { name: 'person command', kind: safeFields({ kind }).kind, env, input: JSON.stringify(message), hold: true, spawn, log, timeoutMs, done });
+  } catch (err) {
+    try { log(`person command failed: ${clip(err?.message ?? 'error', 120)}`); } catch { /* logging must not throw either */ }
   }
 }
 
