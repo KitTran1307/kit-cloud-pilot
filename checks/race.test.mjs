@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { main } from '../start/race.mjs';
 import { addTrack, untrack } from '../hub/hub.mjs';
-import { paths, readJson } from '../hub/lib/store.mjs';
+import { paths, readJson, writeJson } from '../hub/lib/store.mjs';
 import { tmpDir, capture } from './helpers.mjs';
 
 const url = (n) => `https://claude.ai/code/session_ABCDEFGH000${n}`;
@@ -63,6 +63,20 @@ test('a loser that no longer exists: untracked, it is out of the race; with no t
   const { next } = await n.run(['abort', '--race', r.race], { send: gone });
   assert.match(next, /needs nothing more$/);
   assert.doesNotMatch(next, /tracked|untrack/);
+});
+
+test('a loser that merged while it was told to stop keeps the news of its merge', async () => {
+  const w = setup();
+  const { race, workers } = await w.run(['--brief', 'Fix it']);
+  const lost = workers[1].track_id;
+  const queue = path.join(w.p.queues, 's.json');
+  const merges = () => {
+    writeJson(w.p.tracked, readJson(w.p.tracked, []).map((t) => (t.id === lost ? { ...t, active: false } : t)));
+    writeJson(queue, [{ kind: 'merged', urgent: true, trackId: lost, at: 0 }]);
+    return { sent: true };
+  };
+  await w.run(['settle', '--race', race, '--winner', '1'], { send: merges });
+  assert.deepEqual(readJson(queue, []).map((e) => e.kind), ['merged']);
 });
 
 test('a predecessor that could not be told stays tracked', async () => {

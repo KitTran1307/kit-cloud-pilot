@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.22.1
+
+- **Untracking a session also drops its unread news.** `untrack` ended the tracking, but events that were still waiting
+  reached Claude later. A worker of a race that merged before it was stopped keeps its news.
+- **Your own command (`CLOUD_PILOT_PERSON_CMD`) hears of a session that pushed late and then stopped half-way**, also when
+  an earlier "pushed nothing" was already settled.
+
 ## 1.22.0
 
 - **What nobody handled can reach you your own way (off by default).** Set `CLOUD_PILOT_PERSON_CMD` to a mail or chat script:

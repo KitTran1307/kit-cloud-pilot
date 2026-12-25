@@ -158,7 +158,8 @@ function endWorker(p, w, { env, send, text }) {
       res.stopped = Boolean(r.sent);
       if (!r.sent) res.reason = r.reason;
     } else res.reason = 'no session link';
-    if (w.track_id && res.stopped) res.untracked = untrack(p, w.track_id);
+    // One that ended meanwhile keeps its news: a merge may still need its deploy.
+    if (w.track_id && res.stopped && findTrack(loadTracks(p), w.track_id)?.active) res.untracked = untrack(p, w.track_id);
   } catch (err) { res.reason = String(err?.message ?? err).slice(0, 200); }
   return res;
 }

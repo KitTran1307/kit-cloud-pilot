@@ -230,6 +230,23 @@ export function dismiss(p, { id, repo, pr }, nowMs = Date.now()) {
   });
 }
 
+// Call inside withLock: the unread news of one track leaves every queue, held copies included; a held copy with nothing
+// left that needs someone goes too. A file that cannot be read or written keeps its events and stops nothing.
+function dropEvents(p, trackId) {
+  const others = (e) => e?.trackId !== trackId;
+  for (const file of listJson(p.queues)) {
+    try {
+      const body = readJson(file, [], { cache: true });
+      const events = Array.isArray(body) ? body : body?.events;
+      if (!Array.isArray(events) || events.every(others)) continue;
+      const left = events.filter(others);
+      if (Array.isArray(body)) writeJson(file, left);
+      else if (left.some((e) => !isInfoEvent(e))) writeJson(file, { ...body, events: left });
+      else remove(file);
+    } catch (err) { log(p, `untrack ${trackId}: news kept (${String(err?.message ?? err).slice(0, 200)})`); }
+  }
+}
+
 export function untrack(p, id) {
   const done = withLock(p, () => {
     const list = readJson(p.tracked, []);
@@ -239,6 +256,7 @@ export function untrack(p, id) {
     t.endedMs = Date.now();
     t.view = { ...(t.view ?? {}), state: 'untracked', detail: 'untracked' };
     writeJson(p.tracked, list, { backup: true });
+    dropEvents(p, id);
     return true;
   });
   if (done) refreshState(p);
